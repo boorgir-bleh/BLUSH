@@ -1,0 +1,11 @@
+Physics Notes: Newton's Laws of Motion
+
+Newton's first law, also called the law of inertia, states that an object at rest stays at rest and an object in motion stays in motion at a constant velocity, unless acted on by an unbalanced external force. A book on a table will not move by itself, and a hockey puck on smooth ice keeps sliding until friction slows it down.
+
+Newton's second law states that the acceleration of an object depends on the net force acting on it and on its mass. It is written as F = m × a, where F is the net force in newtons, m is the mass in kilograms, and a is the acceleration in metres per second squared. Pushing an empty shopping cart is easier than pushing a full one, because the full cart has more mass and needs more force for the same acceleration.
+
+Newton's third law states that for every action there is an equal and opposite reaction. When you push against a wall, the wall pushes back on you with the same force. A rocket moves forward because it pushes exhaust gases backward, and the gases push the rocket forward.
+
+Key units to remember: force is measured in newtons (N), where one newton is the force needed to accelerate one kilogram by one metre per second squared. Weight is a force, calculated as mass times gravitational acceleration (about 9.8 m/s² on Earth), so a 10 kg object weighs about 98 N.
+
+Exam tip: in numerical questions, always list the given values with units first, convert grams to kilograms, and draw a free-body diagram showing every force acting on the object before applying F = m × a.

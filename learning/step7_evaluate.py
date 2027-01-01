@@ -1,0 +1,119 @@
+"""
+Step 7: Evaluation. Measure how well retrieval works, instead of checking by eye.
+
+eval_questions.json holds questions with known answers (which file, and a phrase
+the right chunk must contain) plus questions the documents don't cover.
+
+For every chunk size, we index the documents into a temporary ChromaDB collection
+(in memory, so your real blush_db/ is not touched) and ask every question.
+
+Measures (all retrieval, no LLM, so it is free and fast):
+    Hit rate @k   share of answerable questions whose right chunk is in the top k.
+    MRR           mean reciprocal rank: right chunk 1st = 1, 2nd = 0.5, 3rd = 0.33,
+                  missing = 0. Rewards putting the right chunk near the top.
+    Cutoff check  with MIN_SCORE: answerable questions wrongly blocked, and
+                  unanswerable questions correctly blocked ("I don't know").
+
+Run it:
+    .venv\\Scripts\\python learning\\step7_evaluate.py
+"""
+
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))   # so these scripts can use ../core.py
+
+import json
+from pathlib import Path
+
+import chromadb
+from fastembed import TextEmbedding
+
+import core as store
+from step2_embeddings import MODEL_NAME
+from step4_answer import MIN_SCORE
+
+HERE = Path(__file__).parent
+DOCUMENTS = HERE / "documents"
+CHUNK_SETTINGS = [(200, 20), (300, 30), (500, 50), (800, 80)]   # (size, overlap)
+K_VALUES = [1, 3, 5]
+CUTOFFS = [0.50, 0.55, 0.58, 0.60, 0.65]
+
+
+def is_right(hit, q):
+    return hit["source"] == q["source"] and q["must_contain"] in hit["text"]
+
+
+def run_questions(collection, questions, q_vectors, n):
+    """For each question, the top n hits as {score, text, source}."""
+    results = []
+    for vec in q_vectors:
+        r = collection.query(query_embeddings=[vec], n_results=n,
+                             include=["documents", "metadatas", "distances"])
+        results.append([{"score": 1 - d, "text": t, "source": m["source"]}
+                        for t, m, d in zip(r["documents"][0], r["metadatas"][0], r["distances"][0])])
+    return results
+
+
+def rank_of_right(hits, q):
+    """1-based rank of the first right chunk, or None if it's not there."""
+    return next((i for i, h in enumerate(hits, start=1) if is_right(h, q)), None)
+
+
+def main() -> None:
+    data = json.loads((HERE / "eval_questions.json").read_text(encoding="utf-8"))
+    questions = data["questions"]
+    answerable = [q for q in questions if q["source"]]
+    unanswerable = [q for q in questions if not q["source"]]
+    print(f"{len(answerable)} answerable + {len(unanswerable)} unanswerable questions.")
+
+    print(f"Loading {MODEL_NAME}...")
+    embedder = TextEmbedding(MODEL_NAME)
+    # The questions don't change between settings, so embed them once.
+    q_vectors = [v.tolist() for v in embedder.embed([f"search_query: {q['question']}" for q in questions])]
+    client = chromadb.EphemeralClient()          # in memory, thrown away at the end
+
+    max_k = max(K_VALUES)
+    all_results = {}
+    print("\n=== Retrieval by chunk size and top k ===")
+    print(f"{'chunk size':>12} {'chunks':>7} " + " ".join(f"{'hit@'+str(k):>7}" for k in K_VALUES) + f" {'MRR':>6}")
+    for size, overlap in CHUNK_SETTINGS:
+        col = client.get_or_create_collection(f"eval_{size}", metadata={"hnsw:space": "cosine"},
+                                              embedding_function=None)
+        store.index_folder(col, DOCUMENTS, embedder, size, overlap)
+        results = run_questions(col, questions, q_vectors, max_k)
+        all_results[size] = results
+
+        ranks = [rank_of_right(res, q) for q, res in zip(questions, results) if q["source"]]
+        hits = [sum(1 for r in ranks if r and r <= k) for k in K_VALUES]
+        mrr = sum(1 / r for r in ranks if r) / len(ranks)
+        print(f"{size:>8}/{overlap:<3} {col.count():>7} "
+              + " ".join(f"{h:>4}/{len(ranks):<2}" for h in hits) + f" {mrr:>6.2f}")
+
+    # ---- Cutoff: uses the best score only, so it doesn't depend on k ----
+    default = all_results[500]
+    print(f"\n=== Score cutoff (chunk size 500) ===")
+    print(f"{'cutoff':>7} {'real questions wrongly blocked':>32} {'off-topic correctly blocked':>29}")
+    for cut in CUTOFFS:
+        wrong = sum(1 for q, r in zip(questions, default) if q["source"] and r[0]["score"] < cut)
+        right = sum(1 for q, r in zip(questions, default) if not q["source"] and r[0]["score"] < cut)
+        mark = "  <- current MIN_SCORE" if cut == MIN_SCORE else ""
+        print(f"{cut:>7.2f} {wrong:>26}/{len(answerable):<5} {right:>23}/{len(unanswerable):<5}{mark}")
+
+    # ---- Detail for the current settings: where does it go wrong? ----
+    print(f"\n=== Each question (chunk size 500, top k 3, cutoff {MIN_SCORE}) ===")
+    for q, res in zip(questions, default):
+        best = res[0]["score"]
+        if q["source"]:
+            rank = rank_of_right(res, q)
+            ok = rank is not None and rank <= 3 and best >= MIN_SCORE
+            why = (f"right chunk ranked {rank}" if rank else "right chunk not in top 5")
+            if best < MIN_SCORE:
+                why += ", but blocked by the cutoff"
+        else:
+            ok = best < MIN_SCORE
+            why = "blocked (I don't know)" if ok else f"NOT blocked, top hit {res[0]['source']}"
+        print(f"  {'OK  ' if ok else 'MISS'} {best:.3f}  {q['question']}  ({why})")
+
+
+if __name__ == "__main__":
+    main()

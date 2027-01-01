@@ -1,0 +1,1111 @@
+"""
+Blush, the desktop app. One file, in five parts:
+
+    settings       what Blush remembers: settings.json, chats.json, and the API key in
+                   Windows Credential Manager (never in a file). All in %LOCALAPPDATA%\\Blush.
+    themes         "midnight" (dark navy) and "paper" (light), pink as the only accent
+    setup wizard   the first-run steps: choose an AI, paste and test a key, pick a theme
+    settings window  General (theme, AI, model, key) and Developer (chunking, top k, cutoff, debug)
+    main window    Library and Chats on the left, the chat in the middle, the cited source on the right
+
+The pipeline itself (loaders, chunking, embeddings, ChromaDB, the LLM) is in core.py.
+Slow work (loading the model, indexing, asking the AI) runs in a background thread,
+one job at a time, so the window never freezes.
+
+Run it: double-click Blush.bat, or  .venv\\Scripts\\python app.py
+"""
+
+import html
+import os
+import re
+import shutil
+import sys
+import time
+import uuid
+from pathlib import Path
+
+from PySide6.QtCore import QFileInfo, QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtGui import QColor, QTextCharFormat, QTextCursor
+from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QFileIconProvider, QFrame,
+                               QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+                               QMainWindow, QMenu, QMessageBox, QPushButton, QSplitter,
+                               QStackedWidget, QTextBrowser, QVBoxLayout, QWidget)
+from PySide6.QtGui import QPalette
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
+                               QFormLayout, QRadioButton, QSpinBox, QTabWidget, QWizard, QWizardPage)
+import keyring
+import json
+
+import core
+from core import MODEL_NAME, SUPPORTED, SYSTEM_PROMPT, build_prompt, load_file
+
+
+# ============================================================ settings
+
+DATA = Path(os.environ.get("BLUSH_DATA") or Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Blush")
+LIBRARY = DATA / "library"          # Blush's own copies of your files
+DB = DATA / "db"
+SETTINGS_FILE = DATA / "settings.json"
+CHATS_FILE = DATA / "chats.json"
+KEYRING_SERVICE = os.environ.get("BLUSH_KEYRING", "Blush")
+
+DEFAULTS = {
+    "setup_done": False,
+    "theme": "dark",
+    "provider": "gemini",
+    "gemini_model": "gemini-3.5-flash-lite",
+    # Developer settings
+    "chunking": "fixed",
+    "chunk_size": 500,
+    "overlap": 50,
+    "top_k": 3,
+    "min_score": 0.58,
+    "debug": False,
+}
+
+GEMINI_MODELS = [               # (model id, label) shown in Settings > General
+    ("gemini-3.8-flash", "3.8 Flash: best quality, often busy"),
+    ("gemini-3.7-flash", "3.7 Flash"),
+    ("gemini-3.6-flash", "3.6 Flash"),
+    ("gemini-3.5-flash", "3.5 Flash"),
+    ("gemini-3.5-flash-lite", "3.5 Flash-Lite: fast"),
+    ("gemini-3.1-flash-lite", "3.1 Flash-Lite: fastest, smallest"),
+]
+
+CHUNKING_STRATEGIES = [          # (id, label, available yet?)
+    ("fixed", "Fixed size with overlap", True),
+    ("recursive", "Recursive (paragraphs, then sentences)", False),
+    ("semantic", "Semantic (split where the meaning changes)", False),
+    ("structure", "By structure (headings, slides, pages)", False),
+    ("parent_child", "Parent-child (small chunks, big context)", False),
+]
+
+
+def _read_json(path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return default
+
+
+def _write_json(path, data):
+    DATA.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)       # write-then-rename, so a crash can't leave half a file
+
+
+def load_settings() -> dict:
+    settings = {**DEFAULTS, **_read_json(SETTINGS_FILE, {})}
+    if settings["theme"] not in THEMES:      # e.g. the old "pink" theme
+        settings["theme"] = "dark"
+    return settings
+
+
+def save_settings(settings: dict) -> None:
+    _write_json(SETTINGS_FILE, settings)
+
+
+def load_chats() -> list:
+    return _read_json(CHATS_FILE, [])
+
+
+def save_chats(chats: list) -> None:
+    _write_json(CHATS_FILE, chats)
+
+
+def get_key(provider: str) -> str | None:
+    try:
+        return keyring.get_password(KEYRING_SERVICE, provider)
+    except Exception:
+        return None
+
+
+def set_key(provider: str, key: str) -> None:
+    keyring.set_password(KEYRING_SERVICE, provider, key)
+
+
+# ============================================================ themes
+# Two themes in the same style as the website: "midnight" (dark navy) and "paper" (light),
+# with pink as the only accent. apply_theme() gives the colours to Qt as a palette (standard
+# widgets) and a style sheet (QSS, Qt's CSS). The chat and source panes read the same colours.
+
+THEMES = {
+    "dark": {
+        "label": "midnight",
+        "bg": "#0b1220", "panel": "#0f1a2b", "panel_alt": "#15233a", "border": "#1e2b41",
+        "text": "#dbe3f0", "muted": "#7d8ca3", "accent": "#ff5c9a", "accent_soft": "rgba(255, 92, 154, 30)",
+        "accent_text": "#1a0710", "user_bubble": "#17263f", "bot_bubble": "#0f1a2b", "highlight": "#5a2440",
+    },
+    "light": {
+        "label": "paper",
+        "bg": "#f6f7f9", "panel": "#ffffff", "panel_alt": "#eef1f5", "border": "#dde2ea",
+        "text": "#18202d", "muted": "#6f7b8c", "accent": "#d0336f", "accent_soft": "rgba(208, 51, 111, 26)",
+        "accent_text": "#ffffff", "user_bubble": "#e9edf3", "bot_bubble": "#ffffff", "highlight": "#f7d3e1",
+    },
+}
+MONO = '"Cascadia Code", "Consolas"'
+
+# The tick in checkboxes and the arrow in drop-downs. Qt style sheets need image files,
+# so these two tiny SVGs are written next to settings.json the first time.
+ICONS = {
+    "check.svg": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M3.5 8.5l3 3 6-7" '
+                 'fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    "chevron.svg": '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" '
+                   'fill="none" stroke="#8c96a8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+}
+
+
+def icon_path(name: str) -> str:
+    path = DATA / "icons" / name
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(ICONS[name], encoding="utf-8")
+    return path.as_posix()
+
+
+def stylesheet(c: dict) -> str:
+    return f"""
+    QWidget {{ font-family: "Segoe UI"; font-size: 10pt; color: {c['text']}; }}
+    QMainWindow, QDialog, QWizard, QWizardPage {{ background: {c['bg']}; }}
+    QFrame#panel {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: 12px; }}
+    QLabel#title {{ font-family: {MONO}; font-size: 16pt; font-weight: 600; }}
+    QLabel#subtitle {{ color: {c['muted']}; font-size: 9pt; }}
+    QLabel#heading {{ font-family: {MONO}; font-size: 10pt; }}
+    QLabel#hint {{ color: {c['muted']}; font-size: 9pt; }}
+    QTextBrowser, QListWidget {{ background: transparent; border: none; }}
+    QListWidget::item {{ padding: 6px 4px; border-radius: 6px; }}
+    QListWidget::item:selected {{ background: {c['panel_alt']}; color: {c['text']}; }}
+    QListWidget::item:hover {{ background: {c['panel_alt']}; }}
+    QLineEdit, QComboBox {{
+        background: {c['bg']}; border: 1px solid {c['border']}; border-radius: 8px; padding: 6px 8px; }}
+    QComboBox {{ font-family: {MONO}; font-size: 9pt; }}
+    QLineEdit:focus {{ border: 1px solid {c['accent']}; }}
+    QComboBox::drop-down {{ border: none; width: 24px; }}
+    QComboBox::down-arrow {{ image: url("{icon_path('chevron.svg')}"); width: 14px; height: 14px; }}
+    QComboBox QAbstractItemView {{ background: {c['panel']}; border: 1px solid {c['border']};
+        selection-background-color: {c['accent']}; selection-color: {c['accent_text']}; }}
+    QSpinBox, QDoubleSpinBox {{ min-height: 26px; }}
+    QLineEdit#ask {{ padding: 10px 14px; border-radius: 10px; font-size: 10.5pt; }}
+    QPushButton {{ font-family: {MONO}; font-size: 9pt; background: transparent; border: 1px solid {c['border']};
+        border-radius: 8px; padding: 7px 14px; }}
+    QPushButton:hover {{ background: {c['panel_alt']}; }}
+    QPushButton:disabled {{ color: {c['muted']}; }}
+    QPushButton#primary {{ background: {c['accent_soft']}; color: {c['accent']}; border: 1px solid {c['accent']}; }}
+    QPushButton#primary:hover {{ background: {c['accent']}; color: {c['accent_text']}; }}
+    QPushButton#primary:disabled {{ background: transparent; color: {c['muted']}; border: 1px solid {c['border']}; }}
+    QPushButton#ghost {{ background: transparent; border: none; color: {c['muted']}; padding: 4px 8px; }}
+    QPushButton#ghost:hover {{ color: {c['accent']}; }}
+    QTabWidget::pane {{ border: 1px solid {c['border']}; border-radius: 8px; background: {c['panel']}; }}
+    QTabBar::tab {{ font-family: {MONO}; background: transparent; padding: 8px 16px; color: {c['muted']}; }}
+    QTabBar::tab:selected {{ color: {c['accent']}; border-bottom: 2px solid {c['accent']}; }}
+    QListWidget::indicator, QCheckBox::indicator {{ width: 15px; height: 15px; border-radius: 4px;
+        border: 1.5px solid {c['muted']}; background: {c['panel']}; }}
+    QListWidget::indicator:checked, QCheckBox::indicator:checked {{
+        background: {c['accent']}; border: 1.5px solid {c['accent']}; image: url("{icon_path('check.svg')}"); }}
+    QSplitter::handle {{ background: transparent; }}
+    QStatusBar {{ color: {c['muted']}; font-family: {MONO}; font-size: 8.5pt; }}
+    QScrollBar:vertical {{ background: transparent; width: 10px; }}
+    QScrollBar::handle:vertical {{ background: {c['border']}; border-radius: 5px; min-height: 30px; }}
+    QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
+    """
+
+
+def palette(c: dict) -> QPalette:
+    p = QPalette()
+    for role, key in [(QPalette.Window, "bg"), (QPalette.Base, "panel_alt"), (QPalette.AlternateBase, "panel"),
+                      (QPalette.Text, "text"), (QPalette.WindowText, "text"), (QPalette.ButtonText, "text"),
+                      (QPalette.Button, "panel_alt"), (QPalette.Highlight, "accent"),
+                      (QPalette.HighlightedText, "accent_text"), (QPalette.Link, "accent"),
+                      (QPalette.ToolTipBase, "panel"), (QPalette.ToolTipText, "text"),
+                      (QPalette.PlaceholderText, "muted")]:
+        p.setColor(role, QColor(c[key]))
+    return p
+
+
+def apply_theme(app, name: str) -> dict:
+    c = THEMES.get(name, THEMES["dark"])
+    # Fusion is a plain style that follows our palette. Set it only once: replacing the
+    # style while widgets are on screen (e.g. a drop-down that is closing) crashes Qt.
+    if not app.property("blush_styled"):
+        app.setStyle("Fusion")
+        app.setProperty("blush_styled", True)
+    app.setPalette(palette(c))
+    app.setStyleSheet(stylesheet(c))
+    return c
+
+
+# ============================================================ setup wizard (first run)
+
+PROVIDERS = {
+    "gemini": {
+        "name": "Google Gemini",
+        "blurb": "Free tier, no card needed. Google may use what you send to improve its products, "
+                 "and there are daily limits.",
+        "steps": 'Go to <a href="https://aistudio.google.com/apikey">aistudio.google.com/apikey</a>, '
+                 "sign in with a Google account, click <b>Create API key</b>, and copy it.",
+    },
+    "claude": {
+        "name": "Anthropic Claude",
+        "blurb": "Paid: you buy API credit in advance. Higher quality answers.",
+        "steps": 'Go to <a href="https://platform.claude.com">platform.claude.com</a>, add credit under '
+                 "Billing, then create a key under <b>API keys</b> and copy it.",
+    },
+}
+
+
+def label(text, name=None, wrap=True):
+    lab = QLabel(text)
+    lab.setWordWrap(wrap)
+    lab.setTextFormat(Qt.RichText)
+    lab.setOpenExternalLinks(True)
+    if name:
+        lab.setObjectName(name)
+    return lab
+
+
+class WelcomePage(QWizardPage):
+    def __init__(self):
+        super().__init__()
+        self.setTitle("Welcome to Blush")
+        lay = QVBoxLayout(self)
+        lay.addWidget(label("<b>Brain Library for Understanding Stored Handouts</b>"))
+        lay.addWidget(label(
+            "Add your documents (PDF, Word, PowerPoint, Excel, text) and ask questions about them. "
+            "Blush finds the right passages and an AI writes the answer, showing where it came from."))
+        lay.addWidget(label(
+            "<b>Privacy:</b> your documents stay on this computer. Only your question and the few "
+            "passages that match it are sent to the AI service you choose next.", "hint"))
+        lay.addStretch()
+
+
+class ProviderPage(QWizardPage):
+    def __init__(self):
+        super().__init__()
+        self.setTitle("Choose your AI")
+        self.setSubTitle("This writes the answers. You can change it later in Settings.")
+        lay = QVBoxLayout(self)
+        self.group = QButtonGroup(self)
+        for pid, info in PROVIDERS.items():
+            rb = QRadioButton(info["name"])
+            rb.setProperty("pid", pid)
+            rb.setChecked(pid == "gemini")
+            self.group.addButton(rb)
+            lay.addWidget(rb)
+            blurb = label(info["blurb"], "hint")
+            blurb.setContentsMargins(24, 0, 0, 10)
+            lay.addWidget(blurb)
+        lay.addStretch()
+
+    def provider(self):
+        return self.group.checkedButton().property("pid")
+
+
+class KeyPage(QWizardPage):
+    def __init__(self, run_job):
+        super().__init__()
+        self.run_job = run_job
+        self.setTitle("Your API key")
+        self.setSubTitle("A key is like a password that lets Blush use the AI on your account.")
+        lay = QVBoxLayout(self)
+        self.steps = label("")
+        lay.addWidget(self.steps)
+        row = QHBoxLayout()
+        self.key = QLineEdit()
+        self.key.setEchoMode(QLineEdit.Password)
+        self.key.setPlaceholderText("Paste your key here")
+        self.key.textChanged.connect(self.key_changed)
+        show = QCheckBox("Show")
+        show.toggled.connect(lambda on: self.key.setEchoMode(QLineEdit.Normal if on else QLineEdit.Password))
+        row.addWidget(self.key)
+        row.addWidget(show)
+        lay.addLayout(row)
+        test_row = QHBoxLayout()
+        self.test_btn = QPushButton("Test key")
+        self.test_btn.clicked.connect(self.test)
+        self.result = label("", "hint")
+        test_row.addWidget(self.test_btn)
+        test_row.addWidget(self.result, 1)
+        lay.addLayout(test_row)
+        self.skip = QCheckBox("Skip for now (Blush will show matching passages but not write answers)")
+        self.skip.toggled.connect(self.completeChanged)
+        lay.addWidget(self.skip)
+        lay.addWidget(label("Keep your key private: never paste it into chats, emails or screenshots. "
+                            "Blush stores it in Windows Credential Manager, not in a file.", "hint"))
+        lay.addStretch()
+
+    def initializePage(self):
+        self.provider = self.wizard().page(1).provider()
+        self.steps.setText(PROVIDERS[self.provider]["steps"])
+        self.result.setText("")
+
+    def key_changed(self):
+        self.result.setText("")
+        self.completeChanged.emit()
+
+    def isComplete(self):
+        return bool(self.key.text().strip()) or self.skip.isChecked()
+
+    def test(self):
+        key = self.key.text().strip()
+        if not key:
+            return
+        self.test_btn.setEnabled(False)
+        self.result.setText("Testing… (a few seconds)")
+
+        def check():
+            core.use(self.provider, key)
+            core.test_key()
+            return True
+
+        def ok(_):
+            self.test_btn.setEnabled(True)
+            self.result.setText("✔ The key works.")
+
+        def bad(message):
+            self.test_btn.setEnabled(True)
+            self.result.setText(f"✘ {message}")
+
+        self.run_job(check, done=ok, failed=bad)
+
+
+class ThemePage(QWizardPage):
+    def __init__(self):
+        super().__init__()
+        self.setTitle("Pick a look")
+        self.setSubTitle("You'll see it change as you click. You can switch any time from the top bar.")
+        lay = QVBoxLayout(self)
+        self.group = QButtonGroup(self)
+        for name, text in [(n, t["label"]) for n, t in THEMES.items()]:
+            rb = QRadioButton(text)
+            rb.setProperty("theme", name)
+            rb.setChecked(name == "dark")
+            rb.toggled.connect(lambda on, n=name: on and apply_theme(QApplication.instance(), n))
+            self.group.addButton(rb)
+            lay.addWidget(rb)
+        lay.addStretch()
+
+    def theme(self):
+        return self.group.checkedButton().property("theme")
+
+
+class DonePage(QWizardPage):
+    def __init__(self):
+        super().__init__()
+        self.setTitle("All set")
+        lay = QVBoxLayout(self)
+        lay.addWidget(label("Next: drag some documents onto the Blush window, or click <b>Add files</b>. "
+                            "Then ask a question. Click a [chunk] in an answer to see where it came from."))
+        lay.addStretch()
+
+
+class SetupWizard(QWizard):
+    def __init__(self, run_job, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Set up Blush")
+        self.setWizardStyle(QWizard.ModernStyle)
+        self.resize(620, 460)
+        self.provider_page = ProviderPage()
+        self.key_page = KeyPage(run_job)
+        self.theme_page = ThemePage()
+        for page in (WelcomePage(), self.provider_page, self.key_page, self.theme_page, DonePage()):
+            self.addPage(page)
+
+    def results(self):
+        key = "" if self.key_page.skip.isChecked() else self.key_page.key.text().strip()
+        return {"provider": self.provider_page.provider(), "key": key, "theme": self.theme_page.theme()}
+
+
+# ============================================================ settings window
+
+def hint(text):
+    lab = QLabel(text)
+    lab.setObjectName("hint")
+    lab.setWordWrap(True)
+    return lab
+
+
+class SettingsDialog(QDialog):
+    def __init__(self, settings: dict, has_key: dict, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Blush settings")
+        self.resize(520, 480)
+        tabs = QTabWidget()
+
+        # ---- General ----
+        general = QWidget()
+        g = QFormLayout(general)
+        self.theme = QComboBox()
+        for name, t in THEMES.items():
+            self.theme.addItem(t["label"], name)
+        self.theme.setCurrentIndex(self.theme.findData(settings["theme"]))
+        g.addRow("Theme", self.theme)
+        self.provider = QComboBox()
+        for pid, info in PROVIDERS.items():
+            self.provider.addItem(info["name"], pid)
+        self.provider.setCurrentIndex(self.provider.findData(settings["provider"]))
+        g.addRow("AI provider", self.provider)
+        self.gemini_model = QComboBox()
+        for mid, text in GEMINI_MODELS:
+            self.gemini_model.addItem(text, mid)
+        self.gemini_model.setCurrentIndex(max(0, self.gemini_model.findData(settings["gemini_model"])))
+        g.addRow("Gemini model", self.gemini_model)
+        g.addRow("", hint("If answers are slow or time out, pick a lighter model. Bigger models are more careful."))
+        self.key = QLineEdit()
+        self.key.setEchoMode(QLineEdit.Password)
+        self.has_key = has_key
+        self.provider.currentIndexChanged.connect(self.update_key_hint)
+        g.addRow("New API key", self.key)
+        self.key_hint = hint("")
+        g.addRow("", self.key_hint)
+        self.update_key_hint()
+        tabs.addTab(general, "General")
+
+        # ---- Developer ----
+        dev = QWidget()
+        d = QFormLayout(dev)
+        self.chunking = QComboBox()
+        for sid, text, ready in CHUNKING_STRATEGIES:
+            self.chunking.addItem(text if ready else f"{text}  (coming soon)", sid)
+            self.chunking.model().item(self.chunking.count() - 1).setEnabled(ready)
+        self.chunking.setCurrentIndex(self.chunking.findData(settings["chunking"]))
+        d.addRow("Chunking strategy", self.chunking)
+        self.chunk_size = QSpinBox()
+        self.chunk_size.setRange(100, 4000)
+        self.chunk_size.setSingleStep(50)
+        self.chunk_size.setSuffix(" characters")
+        self.chunk_size.setValue(settings["chunk_size"])
+        d.addRow("Chunk size", self.chunk_size)
+        self.overlap = QSpinBox()
+        self.overlap.setRange(0, 1000)
+        self.overlap.setSingleStep(10)
+        self.overlap.setSuffix(" characters")
+        self.overlap.setValue(settings["overlap"])
+        d.addRow("Overlap", self.overlap)
+        self.top_k = QSpinBox()
+        self.top_k.setRange(1, 20)
+        self.top_k.setValue(settings["top_k"])
+        d.addRow("Top k (chunks sent to the AI)", self.top_k)
+        self.min_score = QDoubleSpinBox()
+        self.min_score.setRange(0.0, 1.0)
+        self.min_score.setSingleStep(0.01)
+        self.min_score.setDecimals(2)
+        self.min_score.setValue(settings["min_score"])
+        d.addRow("Minimum score (cutoff)", self.min_score)
+        self.debug = QCheckBox("Show retrieved chunks and scores under each answer")
+        self.debug.setChecked(settings["debug"])
+        d.addRow("Debug view", self.debug)
+        self.error = hint("")
+        d.addRow("", self.error)
+        d.addRow("", hint("Changing chunking, chunk size or overlap re-indexes every file. "
+                          "Measured best on the samples (Step 7): 500 / 50, top k 3, cutoff 0.58."))
+        tabs.addTab(dev, "Developer")
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.check_and_accept)
+        buttons.rejected.connect(self.reject)
+        lay = QVBoxLayout(self)
+        lay.addWidget(tabs)
+        lay.addWidget(buttons)
+
+    def update_key_hint(self):
+        pid = self.provider.currentData()
+        self.key_hint.setText("A key is saved. Leave empty to keep it." if self.has_key.get(pid)
+                              else "No key saved for this provider yet. Paste one to get answers.")
+
+    def check_and_accept(self):
+        if self.overlap.value() >= self.chunk_size.value():
+            self.error.setText("Overlap must be smaller than the chunk size.")
+            return
+        self.accept()
+
+    def values(self) -> dict:
+        return {
+            "theme": self.theme.currentData(), "provider": self.provider.currentData(),
+            "gemini_model": self.gemini_model.currentData(),
+            "chunking": self.chunking.currentData(), "chunk_size": self.chunk_size.value(),
+            "overlap": self.overlap.value(), "top_k": self.top_k.value(),
+            "min_score": round(self.min_score.value(), 2), "debug": self.debug.isChecked(),
+        }
+
+    def new_key(self) -> str:
+        return self.key.text().strip()
+
+
+# ============================================================ main window
+
+# ---------- background jobs ----------
+
+class JobSignals(QObject):
+    done = Signal(object)
+    failed = Signal(str)
+
+
+class Job(QRunnable):
+    """Runs fn(*args) in a background thread, then emits done(result) or failed(message)."""
+
+    def __init__(self, fn, *args):
+        super().__init__()
+        self.fn, self.args, self.signals = fn, args, JobSignals()
+
+    def run(self):
+        try:
+            self.signals.done.emit(self.fn(*self.args))
+        except Exception as e:                  # show any error in the app instead of crashing
+            self.signals.failed.emit(str(e) or type(e).__name__)
+
+
+class Relay(QObject):
+    """Lives in the main thread. Signals connected to its methods are delivered there,
+    which matters: only the main thread may touch the window. (A plain lambda would
+    run in the background thread and freeze the app.)"""
+
+    def __init__(self, done, failed, forget):
+        super().__init__()
+        self._done, self._failed, self._forget = done, failed, forget
+
+    @Slot(object)
+    def on_done(self, result):
+        self._forget(self)
+        self._done(result)
+
+    @Slot(str)
+    def on_failed(self, message):
+        self._forget(self)
+        self._failed(message)
+
+
+def panel():
+    frame = QFrame()
+    frame.setObjectName("panel")              # styled as a rounded card by the theme
+    lay = QVBoxLayout(frame)
+    lay.setContentsMargins(14, 12, 14, 12)
+    return frame, lay
+
+
+def text_label(text, name=None):
+    lab = QLabel(text)
+    if name:
+        lab.setObjectName(name)
+    lab.setWordWrap(True)
+    return lab
+
+
+# ---------- the window ----------
+
+class BlushWindow(QMainWindow):
+    def __init__(self, settings):
+        super().__init__()
+        self.settings = settings
+        self.colors = THEMES.get(settings["theme"], THEMES["dark"])
+        self.setWindowTitle("Blush")
+        self.resize(1360, 800)
+        self.setAcceptDrops(True)
+
+        self.embedder = None
+        self.collection = None
+        self.busy = False
+        self.current_citation = None               # (message index, chunk number) shown on the right
+        self.chats = load_chats()
+        self.chat_index = None                     # which chat is open
+        self.notes = []                            # short-lived messages, not saved
+        self.relays = set()
+        self.pool = QThreadPool()
+        self.pool.setMaxThreadCount(1)             # the model and database aren't shared between threads
+
+        root = QWidget()
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(16, 12, 16, 8)
+        outer.addLayout(self.build_top_bar())
+        splitter = QSplitter()
+        splitter.setHandleWidth(12)
+        splitter.addWidget(self.build_left())
+        splitter.addWidget(self.build_chat())
+        splitter.addWidget(self.build_source())
+        splitter.setSizes([290, 600, 470])
+        splitter.setStretchFactor(1, 1)
+        outer.addWidget(splitter, 1)
+        self.setCentralWidget(root)
+
+        self.refresh_chat_list()
+        self.open_chat(0 if self.chats else None)
+        self.set_busy(True, "Loading the embedding model (the first time can take a minute)…")
+        self.run_job(self.startup, done=self.after_index)
+
+    # ----- building the panes -----
+
+    def build_top_bar(self):
+        bar = QHBoxLayout()
+        title = text_label('blush<span style="color:#ff5c9a">_</span>', "title")
+        title.setWordWrap(False)
+        subtitle = text_label("Brain Library for Understanding Stored Handouts", "subtitle")
+        subtitle.setWordWrap(False)
+        bar.addWidget(title)
+        bar.addSpacing(10)
+        bar.addWidget(subtitle, 0, Qt.AlignBottom)
+        bar.addStretch()
+        self.theme_box = QComboBox()
+        for name, t in THEMES.items():
+            self.theme_box.addItem(f"theme: {t['label']}", name)
+        self.theme_box.setCurrentIndex(self.theme_box.findData(self.settings["theme"]))
+        # Wait until the drop-down has closed before restyling the whole app.
+        self.theme_box.currentIndexChanged.connect(
+            lambda: QTimer.singleShot(0, lambda: self.set_theme(self.theme_box.currentData())))
+        settings_btn = QPushButton("settings")
+        settings_btn.clicked.connect(self.open_settings)
+        bar.addWidget(self.theme_box)
+        bar.addWidget(settings_btn)
+        return bar
+
+    def build_left(self):
+        left = QSplitter(Qt.Vertical)
+        left.setHandleWidth(12)
+
+        lib, lay = panel()
+        head = QHBoxLayout()
+        head.addWidget(text_label('<span style="color:#ff5c9a">/</span> library', "heading"))
+        head.addStretch()
+        self.library_count = text_label("", "hint")
+        head.addWidget(self.library_count)
+        lay.addLayout(head)
+        lay.addWidget(text_label("Ticked files are searched.", "hint"))
+        self.library = QListWidget()
+        self.library.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.library.customContextMenuRequested.connect(self.library_menu)
+        empty = text_label("Drop files here\n\nPDF · Word · PowerPoint · Excel · CSV · Text · Markdown", "hint")
+        empty.setAlignment(Qt.AlignCenter)
+        self.library_stack = QStackedWidget()
+        self.library_stack.addWidget(empty)
+        self.library_stack.addWidget(self.library)
+        lay.addWidget(self.library_stack, 1)
+        row = QHBoxLayout()
+        add_btn = QPushButton("+ add files")
+        add_btn.setObjectName("primary")
+        add_btn.clicked.connect(self.pick_files)
+        remove_btn = QPushButton("remove")
+        remove_btn.clicked.connect(self.remove_selected)
+        row.addWidget(add_btn, 1)
+        row.addWidget(remove_btn)
+        lay.addLayout(row)
+        left.addWidget(lib)
+
+        chats, lay = panel()
+        head = QHBoxLayout()
+        head.addWidget(text_label('<span style="color:#ff5c9a">/</span> chats', "heading"))
+        head.addStretch()
+        new_btn = QPushButton("+ new chat")
+        new_btn.setObjectName("ghost")
+        new_btn.clicked.connect(lambda: self.open_chat(None))
+        head.addWidget(new_btn)
+        lay.addLayout(head)
+        self.chat_list = QListWidget()
+        self.chat_list.itemClicked.connect(lambda item: self.open_chat(item.data(Qt.UserRole)))
+        self.chat_list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.chat_list.customContextMenuRequested.connect(self.chat_menu)
+        lay.addWidget(self.chat_list, 1)
+        left.addWidget(chats)
+        left.setSizes([440, 300])
+        return left
+
+    def build_chat(self):
+        frame, lay = panel()
+        self.chat_title = text_label("New chat", "heading")
+        lay.addWidget(self.chat_title)
+        self.chat = QTextBrowser()
+        self.chat.setOpenLinks(False)              # citation clicks are handled by open_citation
+        self.chat.anchorClicked.connect(lambda url: self.open_citation(*map(int, url.toString().split(":")[1:])))
+        lay.addWidget(self.chat, 1)
+        row = QHBoxLayout()
+        self.question = QLineEdit()
+        self.question.setObjectName("ask")
+        self.question.setPlaceholderText("> ask about your documents")
+        self.question.returnPressed.connect(self.ask)
+        self.send_btn = QPushButton("ask ⏎")
+        self.send_btn.setObjectName("primary")
+        self.send_btn.setMinimumHeight(38)
+        self.send_btn.clicked.connect(self.ask)
+        row.addWidget(self.question, 1)
+        row.addWidget(self.send_btn)
+        lay.addLayout(row)
+        return frame
+
+    def build_source(self):
+        frame, lay = panel()
+        lay.addWidget(text_label('<span style="color:#ff5c9a">/</span> source', "heading"))
+        self.source_where = text_label("Click a [n] citation in an answer to see where it came from.", "hint")
+        lay.addWidget(self.source_where)
+        self.source = QTextBrowser()
+        lay.addWidget(self.source, 1)
+        return frame
+
+    # ----- small helpers -----
+
+    def run_job(self, fn, *args, done, failed=None):
+        relay = Relay(done, failed or self.job_failed, self.relays.discard)
+        self.relays.add(relay)                     # keep it alive until the job finishes
+        job = Job(fn, *args)
+        job.signals.done.connect(relay.on_done)
+        job.signals.failed.connect(relay.on_failed)
+        self.pool.start(job)
+
+    def set_busy(self, busy, message=""):
+        self.busy = busy
+        self.question.setEnabled(not busy)
+        self.send_btn.setEnabled(not busy)
+        self.chat_list.setEnabled(not busy)     # don't switch chats while an answer is coming
+        self.statusBar().showMessage(message)
+        if not busy:
+            self.question.setFocus()
+
+    def job_failed(self, message):
+        self.note(f"Something went wrong: {message}", error=True)
+        self.set_busy(False, "Ready.")
+
+    def note(self, text, error=False):
+        self.notes.append({"text": text, "error": error})
+        self.render_chat()
+
+    def checked_files(self):
+        return [self.library.item(i).data(Qt.UserRole) for i in range(self.library.count())
+                if self.library.item(i).checkState() == Qt.Checked]
+
+    # ----- theme and settings -----
+
+    def set_theme(self, name):
+        self.settings["theme"] = name
+        save_settings(self.settings)
+        self.colors = apply_theme(QApplication.instance(), name)
+        if self.theme_box.currentData() != name:
+            self.theme_box.setCurrentIndex(self.theme_box.findData(name))
+        self.render_chat()
+        if self.current_citation:
+            self.open_citation(*self.current_citation)   # redraw the highlight in the new colour
+
+    def open_settings(self):
+        has_key = {pid: bool(get_key(pid)) or (pid == core.LLM_PROVIDER and not core.missing_key())
+                   for pid in core.KEY_NAMES}
+        dialog = SettingsDialog(self.settings, has_key, self)
+        if not dialog.exec():
+            return
+        new = dialog.values()
+        rechunk = any(new[k] != self.settings[k] for k in ("chunking", "chunk_size", "overlap"))
+        self.settings.update(new)
+        save_settings(self.settings)
+        if dialog.new_key():
+            set_key(new["provider"], dialog.new_key())
+        core.use(new["provider"], dialog.new_key() or get_key(new["provider"]))
+        core.GEMINI_MODEL = new["gemini_model"]
+        self.set_theme(new["theme"])
+        if rechunk and not self.busy:
+            self.set_busy(True, "Re-indexing with the new chunk settings…")
+            self.run_job(self.reindex, done=self.after_index)
+
+    # ----- indexing (background) -----
+
+    def startup(self):
+        from fastembed import TextEmbedding         # imported here so the window opens quickly
+        LIBRARY.mkdir(parents=True, exist_ok=True)
+        self.embedder = TextEmbedding(MODEL_NAME)
+        self.collection = core.open_collection(DB)
+        return self.reindex()
+
+    def reindex(self):
+        s = self.settings
+        return core.index_folder(self.collection, LIBRARY, self.embedder, s["chunk_size"], s["overlap"])
+
+    def after_index(self, counts):
+        was_checked = {self.library.item(i).data(Qt.UserRole): self.library.item(i).checkState()
+                       for i in range(self.library.count())}
+        per_file = {}
+        for meta in self.collection.get(include=["metadatas"])["metadatas"]:
+            per_file[meta["source"]] = per_file.get(meta["source"], 0) + 1
+        icons = QFileIconProvider()
+        self.library.clear()
+        for name in sorted(per_file, key=str.lower):
+            item = QListWidgetItem(icons.icon(QFileInfo(str(LIBRARY / name))), name)
+            item.setData(Qt.UserRole, name)
+            item.setToolTip(f"{per_file[name]} chunks")
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(was_checked.get(name, Qt.Checked))   # new files start ticked
+            self.library.addItem(item)
+        self.library_stack.setCurrentIndex(1 if per_file else 0)
+        self.library_count.setText(f"{len(per_file)} files")
+        done = f"Embedded {counts['chunks_embedded']} new chunks. " if counts["chunks_embedded"] else ""
+        self.set_busy(False, f"{done}{len(per_file)} files, {self.collection.count()} chunks. Ready.")
+
+    # ----- adding and removing files -----
+
+    def pick_files(self):
+        exts = " ".join(f"*{e}" for e in sorted(SUPPORTED))
+        paths, _ = QFileDialog.getOpenFileNames(self, "Add files to Blush", "", f"Documents ({exts})")
+        self.add_files([Path(p) for p in paths])
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        self.add_files([Path(u.toLocalFile()) for u in event.mimeData().urls()])
+
+    def add_files(self, paths):
+        if self.busy:
+            self.note("Blush is busy. Add the files again in a moment.")
+            return
+        added, skipped = 0, []
+        for p in paths:
+            if not p.is_file() or p.suffix.lower() not in SUPPORTED:
+                skipped.append(p.name)
+                continue
+            target = LIBRARY / p.name
+            if target.exists() and QMessageBox.question(
+                    self, "Replace file?", f"{p.name} is already in the library. Replace it?") != QMessageBox.Yes:
+                continue
+            shutil.copy2(p, target)                 # Blush keeps its own copy
+            added += 1
+        if skipped:
+            self.note(f"Skipped (not a supported file type): {', '.join(skipped)}")
+        if added:
+            self.set_busy(True, f"Reading and indexing {added} file(s)…")
+            self.run_job(self.reindex, done=self.after_index)
+
+    def remove_selected(self):
+        item = self.library.currentItem()
+        if not item or self.busy:
+            return
+        name = item.data(Qt.UserRole)
+        if QMessageBox.question(self, "Remove file?",
+                                f"Remove {name} from Blush?\n\nYour original file is not touched.") != QMessageBox.Yes:
+            return
+        (LIBRARY / name).unlink(missing_ok=True)
+        self.set_busy(True, "Updating the library…")
+        self.run_job(self.reindex, done=self.after_index)
+
+    def library_menu(self, pos):
+        menu = QMenu(self)
+        menu.addAction("Tick all", lambda: self.tick_all(Qt.Checked))
+        menu.addAction("Untick all", lambda: self.tick_all(Qt.Unchecked))
+        if self.library.itemAt(pos):
+            menu.addAction("Remove", self.remove_selected)
+        menu.exec(self.library.mapToGlobal(pos))
+
+    def tick_all(self, state):
+        for i in range(self.library.count()):
+            self.library.item(i).setCheckState(state)
+
+    # ----- chats -----
+
+    def current_messages(self):
+        return self.chats[self.chat_index]["messages"] if self.chat_index is not None else []
+
+    def refresh_chat_list(self):
+        self.chat_list.clear()
+        for i, chat in enumerate(self.chats):
+            item = QListWidgetItem(chat["title"])
+            item.setData(Qt.UserRole, i)
+            item.setToolTip(time.strftime("%d %b %Y, %H:%M", time.localtime(chat["created"])))
+            self.chat_list.addItem(item)
+            if i == self.chat_index:
+                item.setSelected(True)
+
+    def open_chat(self, index):
+        """index None = a new, empty chat (only saved once you ask something)."""
+        self.chat_index = index
+        self.notes = []
+        self.current_citation = None
+        self.chat_title.setText(self.chats[index]["title"] if index is not None else "New chat")
+        self.source.clear()
+        self.source_where.setText("Click a [n] citation in an answer to see where it came from.")
+        self.refresh_chat_list()
+        self.render_chat()
+
+    def chat_menu(self, pos):
+        item = self.chat_list.itemAt(pos)
+        if not item or self.busy:
+            return
+        menu = QMenu(self)
+        menu.addAction("Delete chat", lambda: self.delete_chat(item.data(Qt.UserRole)))
+        menu.exec(self.chat_list.mapToGlobal(pos))
+
+    def delete_chat(self, index):
+        if QMessageBox.question(self, "Delete chat?", f"Delete \"{self.chats[index]['title']}\"?") != QMessageBox.Yes:
+            return
+        del self.chats[index]
+        save_chats(self.chats)
+        self.open_chat(0 if self.chats else None)
+
+    # ----- asking -----
+
+    def ask(self):
+        question = self.question.text().strip()
+        if not question or self.busy:
+            return
+        sources = self.checked_files()
+        if not sources:
+            self.note("Tick at least one file in the library first.")
+            return
+        if self.chat_index is None:                 # first question starts a saved chat
+            title = question if len(question) <= 40 else question[:38] + "…"
+            self.chats.insert(0, {"id": uuid.uuid4().hex, "title": title, "created": time.time(), "messages": []})
+            self.chat_index = 0
+            self.chat_title.setText(title)
+            self.refresh_chat_list()
+        self.notes = []
+        self.question.clear()
+        self.current_messages().append({"role": "user", "text": question})
+        save_chats(self.chats)
+        self.set_busy(True, "Searching your documents…")
+        self.render_chat(thinking=True)
+        s = self.settings
+        chat_id = self.chats[self.chat_index]["id"]
+        self.run_job(self.answer, chat_id, question, sources, s["top_k"], s["min_score"], done=self.show_answer)
+
+    def answer(self, chat_id, question, sources, top_k, min_score):
+        """Background thread: retrieve, apply the cutoff, then ask the AI."""
+        hits = core.search(self.collection, self.embedder, question, top_k, sources)
+        msg = {"role": "blush", "chat_id": chat_id, "hits": hits, "cutoff": min_score}
+        if not hits or hits[0]["score"] < min_score:
+            return {**msg, "kind": "idk", "text": "I don't know. The documents don't cover that."}
+        if core.missing_key():
+            return {**msg, "kind": "passages",
+                    "text": "No API key is set, so here are the passages that match. Add a key in Settings to get written answers."}
+        try:
+            return {**msg, "kind": "answer", "text": core.ask_llm(SYSTEM_PROMPT, build_prompt(question, hits))}
+        except core.LLMError as e:
+            return {**msg, "kind": "passages", "text": f"{e}\n\nHere are the passages that match."}
+
+    def show_answer(self, result):
+        chat = next(c for c in self.chats if c["id"] == result.pop("chat_id"))
+        chat["messages"].append(result)
+        save_chats(self.chats)
+        self.set_busy(False, "Ready.")
+        self.render_chat()
+        if result["kind"] == "passages" and result["hits"]:
+            self.open_citation(len(self.current_messages()) - 1, 1)
+
+    # ----- drawing the chat -----
+
+    def render_chat(self, thinking=False):
+        c = self.colors
+        self.chat.document().setDefaultStyleSheet(
+            f"a {{ color: {c['accent']}; text-decoration: none; font-family: Consolas; }}")
+        parts = []
+        messages = self.current_messages()
+        if not messages and not thinking:
+            parts.append(f'<p style="color:{c["muted"]}"><br><br><br>'
+                         f'<span style="font-size:20pt; color:{c["text"]}">ask your </span>'
+                         f'<span style="font-size:20pt; color:{c["accent"]}">handouts</span>'
+                         f'<span style="font-size:20pt; color:{c["text"]}">.</span><br><br>'
+                         f'Blush answers only from the ticked files, and shows where each answer came from.</p>')
+        for n, m in enumerate(messages):
+            if m["role"] == "user":
+                parts.append(self.bubble(html.escape(m["text"]), c["user_bubble"], right=True))
+            else:
+                parts.append(self.bubble(self.answer_html(n, m), c["bot_bubble"]))
+        if thinking:
+            parts.append(self.bubble(f'<span style="color:{c["muted"]}; font-family:Consolas">blush is thinking…</span>', c["bot_bubble"]))
+        for note in self.notes:
+            color = "#d0342c" if note["error"] else c["muted"]
+            parts.append(f'<p style="color:{color}; font-size:9pt">{html.escape(note["text"])}</p>')
+        self.chat.setHtml("".join(parts))
+        bar = self.chat.verticalScrollBar()
+        QTimer.singleShot(0, lambda: bar.setValue(bar.maximum()))   # after the layout has settled
+
+    def bubble(self, inner, color, right=False):
+        align = "right" if right else "left"
+        return (f'<table align="{align}" width="80%" cellpadding="10" cellspacing="0" style="margin: 6px 0">'
+                f'<tr><td style="background:{color}">{inner}</td></tr></table><br clear="all">')
+
+    def answer_html(self, n, m):
+        c = self.colors
+        text = html.escape(m["text"]).replace("\n", "<br>")
+        text = re.sub(r"\[chunk (\d+)\]", lambda g: f'<a href="cite:{n}:{g.group(1)}">[{g.group(1)}]</a>', text)
+        out = f'<span style="color:{c["muted"]}; font-family:Consolas; font-size:9pt">blush</span><br>{text}'
+        hits = m.get("hits", [])
+        if m["kind"] == "idk" and hits:
+            out += f'<br><span style="color:{c["muted"]}; font-size:9pt">Best match scored {hits[0]["score"]:.2f}, below the cutoff of {m["cutoff"]}.</span>'
+        elif hits:
+            rows = "<br>".join(
+                f'<a href="cite:{n}:{i}">[{i}]</a> {html.escape(h["source"])}, {html.escape(h["location"])}'
+                for i, h in enumerate(hits, start=1))
+            out += f'<br><br><span style="color:{c["muted"]}; font-size:9pt">Sources<br>{rows}</span>'
+        if self.settings["debug"] and hits:
+            rows = "".join(
+                f'<tr><td>{i}</td><td>{h["score"]:.3f}{"" if h["score"] >= m["cutoff"] else " ✘"}</td>'
+                f'<td>{html.escape(h["source"])}, {html.escape(h["location"])}<br>'
+                f'<span style="color:{c["muted"]}">{html.escape(" ".join(h["text"].split())[:180])}…</span></td></tr>'
+                for i, h in enumerate(hits, start=1))
+            out += (f'<br><br><span style="font-size:8.5pt"><b>Debug:</b> top {len(hits)} chunks, cutoff {m["cutoff"]}'
+                    f'<table cellpadding="3" style="font-size:8.5pt">{rows}</table></span>')
+        return out
+
+    # ----- source pane -----
+
+    def open_citation(self, message_index, chunk_number):
+        messages = self.current_messages()
+        if message_index >= len(messages) or chunk_number > len(messages[message_index].get("hits", [])):
+            return
+        hit = messages[message_index]["hits"][chunk_number - 1]
+        self.current_citation = (message_index, chunk_number)
+        path = LIBRARY / hit["source"]
+        self.source_where.setText(f"{hit['source']}  ·  {hit['location']}")
+        if not path.exists():
+            self.source.setPlainText("This file has been removed from the library.")
+            return
+
+        # Rebuild the whole document as text, section by section, and remember where
+        # the cited section starts, so we can find the chunk inside it.
+        full, section_start = "", None
+        for section in load_file(path):
+            if section["location"] == hit["location"] and section_start is None:
+                section_start = len(full)
+            full += f"── {section['location']} ──\n{section['text'].replace(chr(13), '')}\n\n"
+
+        self.source.setCurrentCharFormat(QTextCharFormat())    # forget any old highlight colour
+        self.source.setPlainText(full)
+        chunk = hit["text"].replace("\r", "")
+        start = full.find(chunk, section_start or 0)
+        if start < 0:
+            return
+        cursor = QTextCursor(self.source.document())
+        cursor.setPosition(start)
+        cursor.setPosition(start + len(chunk), QTextCursor.KeepAnchor)
+        fmt = QTextCharFormat()
+        fmt.setBackground(QColor(self.colors["highlight"]))
+        cursor.mergeCharFormat(fmt)
+        cursor.setPosition(start)
+        self.source.setTextCursor(cursor)
+        self.source.ensureCursorVisible()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("Blush")
+    settings = load_settings()
+    apply_theme(app, settings["theme"])
+    # A key saved by the wizard wins; otherwise an environment variable (setx) still works.
+    core.use(settings["provider"], get_key(settings["provider"]))
+    core.GEMINI_MODEL = settings["gemini_model"]   # chosen in Settings > General
+
+    window = BlushWindow(settings)          # starts loading the model in the background
+    if not settings["setup_done"]:
+        env_before = dict(os.environ)       # "Test key" sets the key; undo that if the user skips
+        wizard = SetupWizard(window.run_job)
+        if wizard.exec():
+            r = wizard.results()
+            settings.update(provider=r["provider"], theme=r["theme"], setup_done=True)
+            if r["key"]:
+                set_key(r["provider"], r["key"])
+            save_settings(settings)
+        for name in core.KEY_NAMES.values():
+            if name in env_before:
+                os.environ[name] = env_before[name]
+            else:
+                os.environ.pop(name, None)
+        core.use(settings["provider"], get_key(settings["provider"]))
+        window.set_theme(settings["theme"])
+    window.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

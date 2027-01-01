@@ -1,0 +1,13 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Data made while running (never commit)
+web_data/
+learning/blush_db/
+*.zip
+.env
+
+# Personal documents stay off GitHub
+docs/

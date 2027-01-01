@@ -1,0 +1,32 @@
+{
+  "_how_to_read": "source = the file the answer is in; must_contain = a phrase from the chunk with the answer. A retrieved chunk counts as correct if it is from that file AND contains that phrase. source null = the documents do not cover it, so the right answer is 'I don't know'.",
+  "questions": [
+    {"question": "How do plants make their food?", "source": "biology.pdf", "must_contain": "Photosynthesis is how plants"},
+    {"question": "Which part of a plant cell does photosynthesis happen in?", "source": "biology.pdf", "must_contain": "chloroplasts"},
+    {"question": "What do cells get from breaking down glucose?", "source": "biology.pdf", "must_contain": "release energy"},
+    {"question": "What does the atomic number tell you?", "source": "chemistry.md", "must_contain": "number of protons"},
+    {"question": "What is the pH of pure water?", "source": "chemistry.md", "must_contain": "pH of 7"},
+    {"question": "Is a liquid with pH 3 an acid or a base?", "source": "chemistry.md", "must_contain": "below 7"},
+    {"question": "What time do the exams begin?", "source": "exam_timetable.docx", "must_contain": "10:00"},
+    {"question": "Do I need to bring a calculator?", "source": "exam_timetable.docx", "must_contain": "calculator"},
+    {"question": "When is the chemistry exam?", "source": "exam_timetable.docx", "must_contain": "14 Jan"},
+    {"question": "How long is the biology paper?", "source": "exam_timetable.docx", "must_contain": "Biology, Date: 16 Jan"},
+    {"question": "What did Ravi score in physics?", "source": "marks.xlsx", "must_contain": "Ravi"},
+    {"question": "How many marks did Meera get?", "source": "marks.xlsx", "must_contain": "Meera"},
+    {"question": "What is the law of inertia?", "source": "physics_notes.txt", "must_contain": "law of inertia"},
+    {"question": "What is the formula linking force, mass and acceleration?", "source": "physics_notes.txt", "must_contain": "F = m × a"},
+    {"question": "Why does a rocket move forward?", "source": "physics_notes.txt", "must_contain": "exhaust gases"},
+    {"question": "How much does a 10 kg object weigh?", "source": "physics_notes.txt", "must_contain": "98 N"},
+    {"question": "What should I draw before solving a force problem?", "source": "physics_notes.txt", "must_contain": "free-body diagram"},
+    {"question": "What does active recall mean?", "source": "study_tips.pptx", "must_contain": "testing yourself"},
+    {"question": "Any advice for the day of the exam?", "source": "study_tips.pptx", "must_contain": "Sleep well"},
+    {"question": "Who got the highest mark?", "source": "marks.xlsx", "must_contain": "91", "note": "hard: needs every row compared, not similarity"},
+
+    {"question": "Who won the 2022 football World Cup?", "source": null},
+    {"question": "How do I bake a chocolate cake?", "source": null},
+    {"question": "What is the capital of France?", "source": null},
+    {"question": "How many days of annual leave do employees get?", "source": null},
+    {"question": "When is the maths exam?", "source": null, "note": "near miss: maths is mentioned, but there is no maths exam date"},
+    {"question": "What is DNA made of?", "source": null, "note": "near miss: biology topic the notes don't cover"}
+  ]
+}

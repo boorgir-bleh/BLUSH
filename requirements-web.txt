@@ -1,0 +1,13 @@
+# What the website needs on a server (no desktop/Qt libraries).
+# Versions are pinned (==) so a surprise update can't change or break the site.
+chromadb==1.5.9
+fastapi==0.170.8
+fastembed==0.10.0
+google-genai==3.12.0
+numpy==2.6.0
+openpyxl==3.1.5
+pypdf==7.4.2
+python-docx==1.2.0
+python-multipart==0.0.37
+python-pptx==1.0.2
+uvicorn==0.58.0

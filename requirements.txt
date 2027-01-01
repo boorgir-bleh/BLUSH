@@ -1,0 +1,12 @@
+fastembed
+numpy
+google-genai
+anthropic
+pypdf
+python-docx
+openpyxl
+python-pptx
+fpdf2
+chromadb
+PySide6
+keyring
