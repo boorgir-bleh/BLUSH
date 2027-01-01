@@ -34,7 +34,7 @@ question ─► embed it ─► cosine similarity search over the ticked files �
 | Vector database | ChromaDB, with one collection per visitor |
 | Answers | Google Gemini (default `gemini-3.5-flash-lite`) |
 
-The shared pipeline is one file, `core.py`, one folder up in `doc_qa/`. Both the website and the desktop app (`app.py`) use it.
+The shared pipeline is one file, `core.py`, one folder up in `BLUSH/`. Both the website and the desktop app (`app.py`) use it.
 
 ## Privacy and limits
 
@@ -47,7 +47,7 @@ The shared pipeline is one file, `core.py`, one folder up in `doc_qa/`. Both the
 
 ## Run it on your computer
 
-From the `doc_qa` folder:
+From the `BLUSH` folder:
 
 ```powershell
 .venv\Scripts\python -m pip install -r requirements-web.txt
@@ -69,16 +69,14 @@ Then open http://127.0.0.1:8000. You can also double-click **Blush Web.bat**.
 | `MAX_FILE_MB` | 10 | Largest single upload |
 | `MAX_SESSION_MB` | 30 | Total upload space per visitor |
 | `MAX_FILES` | 20 | Most files per visitor |
-| `BLUSH_WEB_DATA` | `doc_qa/web_data` | Where uploads and the database are kept |
+| `BLUSH_WEB_DATA` | `BLUSH/web_data` | Where uploads and the database are kept |
 | `DESKTOP_DOWNLOAD_URL` | none | Link to the desktop app's `.exe`, for example on GitHub Releases. Until it is set, the download window says "coming soon". |
 
 ## Putting it online
 
-The `Dockerfile` in `doc_qa/` packages the website for hosting services that run containers, such as Hugging Face Spaces (Docker type), Render or Railway. Set `GEMINI_API_KEY` as a **secret** in the host's settings, never in the code.
+The website isn't hosted online. It needs a running Python server (for file parsing, the embedding model, ChromaDB and the secret Gemini key), and the free host we planned on, Hugging Face Spaces, now charges for that (Docker Spaces need paid credit). So Blush runs locally with `Blush Web.bat`, and the project is shared as a GitHub repository with screenshots and a demo video.
 
-The embedding model needs roughly 0.5 to 1 GB of memory, so a free plan with only 512 MB may be too small.
-
-The Dockerfile has not been test-built yet, because Docker isn't installed on the development machine.
+To host it later, use a service that runs Python or containers (Render, Railway, Fly.io, a small cloud server). Set `GEMINI_API_KEY` as a **secret** in the host's settings, never in the code, and `TRUST_PROXY=1` if the host puts a proxy in front. The embedding model needs roughly 0.5 to 1 GB of memory, so a free plan with only 512 MB may be too small.
 
 ## Known limitations
 
