@@ -4,6 +4,12 @@
 
 Blush is a retrieval-augmented generation (RAG) app, built step by step as a learning project. It comes as a Windows desktop app and as a small website.
 
+![The Blush website: an answer with a citation, and the cited passage highlighted in the source file](screenshots/website.png)
+
+| Desktop app | Developer settings |
+| --- | --- |
+| ![The Blush desktop app with library, chat and highlighted source](screenshots/desktop.png) | ![Settings, Developer tab: chunking strategy, size, search mode, top k and cutoff](screenshots/desktop_settings.png) |
+
 ## What it does
 
 - Reads PDF, Word, PowerPoint, Excel, CSV, text and Markdown files
