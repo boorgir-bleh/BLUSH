@@ -679,7 +679,6 @@ class BlushWindow(QMainWindow):
         self.library_count = text_label("", "hint")
         head.addWidget(self.library_count)
         lay.addLayout(head)
-        lay.addWidget(text_label("Ticked files are searched.", "hint"))
         self.library = QListWidget()
         self.library.setContextMenuPolicy(Qt.CustomContextMenu)
         self.library.customContextMenuRequested.connect(self.library_menu)
