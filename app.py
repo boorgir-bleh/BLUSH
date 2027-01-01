@@ -5,7 +5,7 @@ Blush, the desktop app. One file, in five parts:
                    Windows Credential Manager (never in a file). All in %LOCALAPPDATA%\\Blush.
     themes         "midnight" (dark navy) and "paper" (light), pink as the only accent
     setup wizard   the first-run steps: choose an AI, paste and test a key, pick a theme
-    settings window  General (theme, AI, model, key) and Developer (chunking, top k, cutoff, debug)
+    settings window  General (theme, AI, model, key) and Developer (chunking, search mode, top k, cutoff, debug)
     main window    Library and Chats on the left, the chat in the middle, the cited source on the right
 
 The pipeline itself (loaders, chunking, embeddings, ChromaDB, the LLM) is in core.py.
@@ -58,6 +58,7 @@ DEFAULTS = {
     "chunking": "parent_child",
     "chunk_size": 800,
     "overlap": 80,
+    "search": "vector",
     "top_k": 3,
     "min_score": 0.58,
     "debug": False,
@@ -482,6 +483,11 @@ class SettingsDialog(QDialog):
         self.overlap.setSuffix(" characters")
         self.overlap.setValue(settings["overlap"])
         d.addRow("Overlap", self.overlap)
+        self.search = QComboBox()
+        self.search.addItem("Meaning only (embeddings)", "vector")
+        self.search.addItem("Hybrid (meaning + keywords, BM25)", "hybrid")
+        self.search.setCurrentIndex(max(0, self.search.findData(settings["search"])))
+        d.addRow("Search", self.search)
         self.top_k = QSpinBox()
         self.top_k.setRange(1, 20)
         self.top_k.setValue(settings["top_k"])
@@ -498,7 +504,7 @@ class SettingsDialog(QDialog):
         self.error = hint("")
         d.addRow("", self.error)
         d.addRow("", hint("Changing chunking, chunk size or overlap re-indexes every file. "
-                          "Measured best on the samples (Step 7): parent-child, 800 / 80, top k 3, cutoff 0.58."))
+                          "Measured best on the samples (Step 7): parent-child, 800 / 80, meaning-only search, top k 3, cutoff 0.58."))
         tabs.addTab(dev, "Developer")
 
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
@@ -524,7 +530,7 @@ class SettingsDialog(QDialog):
             "theme": self.theme.currentData(), "provider": self.provider.currentData(),
             "gemini_model": self.gemini_model.currentData(),
             "chunking": self.chunking.currentData(), "chunk_size": self.chunk_size.value(),
-            "overlap": self.overlap.value(), "top_k": self.top_k.value(),
+            "overlap": self.overlap.value(), "search": self.search.currentData(), "top_k": self.top_k.value(),
             "min_score": round(self.min_score.value(), 2), "debug": self.debug.isChecked(),
         }
 
@@ -961,9 +967,9 @@ class BlushWindow(QMainWindow):
 
     def answer(self, chat_id, question, sources, top_k, min_score):
         """Background thread: retrieve, apply the cutoff, then ask the AI."""
-        hits = core.search(self.collection, self.embedder, question, top_k, sources)
+        hits = core.search(self.collection, self.embedder, question, top_k, sources, self.settings["search"])
         msg = {"role": "blush", "chat_id": chat_id, "hits": hits, "cutoff": min_score}
-        if not hits or hits[0]["score"] < min_score:
+        if not hits or max(h["score"] for h in hits) < min_score:   # hybrid order isn't by score
             return {**msg, "kind": "idk", "text": "I don't know. The documents don't cover that."}
         if core.missing_key():
             return {**msg, "kind": "passages",

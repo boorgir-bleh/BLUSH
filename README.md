@@ -64,6 +64,8 @@ python -m venv .venv
 
 **Why parent-child over semantic:** they tied on accuracy. Parent-child indexes about twice as fast, because semantic embeds every sentence to find topic shifts. It also has no threshold to tune, and its results stayed stable between runs. It's never worse than fixed-size on short documents either.
 
+**Hybrid search (BM25 keywords + embeddings, merged with reciprocal rank fusion)** is built in as a desktop option (Settings > Developer > Search). Re-running every strategy and size with it, it didn't beat meaning-only search: parent-child 800 went from 35/36 to 33/36, and the best setups stayed the same. The questions are paraphrases, and keyword matching pulled in passages that share the question's words but not its answer. It would suit exact-term lookups (codes, IDs), so it's an option, not the default.
+
 **What the tests exposed:** near-miss off-topic questions score 0.57–0.72, overlapping the lowest real answer (0.59). So the similarity cutoff alone blocks only the obvious ones (4 of 9). The second layer is the system prompt's "I don't know" rule, checked with a live Gemini call. A near-miss question that passed the cutoff at 0.588 got *"I don't know. The documents don't cover that."*
 
 ## Website security

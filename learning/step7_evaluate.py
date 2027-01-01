@@ -44,10 +44,18 @@ def is_right(hit, q):
     return hit["source"] == q["source"] and q["must_contain"] in hit["text"]
 
 
-def run_questions(collection, questions, q_vectors, n):
+def run_questions(collection, questions, q_vectors, n, mode="vector"):
     """For each question, the top n hits as {score, text, source}. Uses the app's own
-    search, so parent-child results are scored on the parent passage the AI would read."""
+    search, so parent-child results are scored on the parent passage the AI would read.
+    mode "hybrid" adds keyword (BM25) ranking, merged by reciprocal rank fusion."""
+    if mode == "hybrid":
+        return [store.search_hybrid(collection, vec, q["question"], n) for q, vec in zip(questions, q_vectors)]
     return [store.search_vector(collection, vec, n) for vec in q_vectors]
+
+
+def best_score(hits, k=3):
+    """The score the cutoff looks at: the best cosine score among the passages the AI would get."""
+    return max(h["score"] for h in hits[:k])
 
 
 def score(questions, results):
@@ -107,7 +115,7 @@ def main() -> None:
             qs = [(q, r) for q, r in zip(questions, results) if keep(q)]
             ranks, hits, mrr = score([q for q, _ in qs], [r for _, r in qs])
             off = [r for q, r in qs if not q["source"]]
-            blocked = sum(1 for r in off if r[0]["score"] < MIN_SCORE)
+            blocked = sum(1 for r in off if best_score(r) < MIN_SCORE)
             print(f"{strategy if name == 'all' else '':>13} {name:>6} {col.count() if name == 'all' else '':>7} "
                   f"{f'{seconds:.1f}' if name == 'all' else '':>8} "
                   + " ".join(f"{h:>4}/{len(ranks):<2}" for h in hits) + f" {mrr:>6.2f} {blocked:>12}/{len(off)}")
@@ -127,6 +135,30 @@ def main() -> None:
             ranks, hits, mrr = score(long_qs, run_questions(col, long_qs, long_vecs, max_k))
             cells.append(f"{hits[0]:>2}/{len(ranks)} {hits[1]:>2}/{len(ranks)} {mrr:.2f}")
         print(f"{strategy:>13} " + " ".join(f"{c:>20}" for c in cells))
+
+    # ---- Did hybrid search change which chunking is best? Every strategy x size x search mode ----
+    print("\n=== All 45 questions: strategy x chunk size x search mode ===")
+    print(f"{'strategy':>13} {'size':>8} {'mode':>7} {'hit@1':>6} {'hit@3':>6} {'MRR':>5} "
+          f"{'long hit@1':>10} {'short hit@1':>11} {'off-topic blocked':>18} {'search ms':>9}")
+    long_mask = [q.get("group") == "long" for q in questions]
+    grid = [(s, 300, 30) for s in store.STRATEGIES] + [(s, 500, 50) for s in store.STRATEGIES] \
+        + [(s, 800, 80) for s in store.STRATEGIES] + [("fixed", 1000, 100)]
+    for strategy, size, overlap in grid:
+        col = client.get_or_create_collection(f"grid_{strategy}_{size}", metadata={"hnsw:space": "cosine"},
+                                              embedding_function=None)
+        store.index_folder(col, DOCUMENTS, embedder, size, overlap, strategy)
+        for mode in store.SEARCH_MODES:
+            t0 = time.time()
+            results = run_questions(col, questions, q_vectors, max_k, mode)
+            ms = (time.time() - t0) * 1000 / len(questions)
+            ranks, hits, mrr = score(questions, results)
+            long_r = [rank_of_right(r, q) for q, r, lg in zip(questions, results, long_mask) if q["source"] and lg]
+            short_r = [rank_of_right(r, q) for q, r, lg in zip(questions, results, long_mask) if q["source"] and not lg]
+            off = [r for q, r in zip(questions, results) if not q["source"]]
+            blocked = sum(1 for r in off if best_score(r) < MIN_SCORE)
+            print(f"{strategy:>13} {f'{size}/{overlap}':>8} {mode:>7} {hits[0]:>3}/{len(ranks)} {hits[1]:>3}/{len(ranks)} "
+                  f"{mrr:>5.2f} {sum(1 for r in long_r if r == 1):>7}/{len(long_r)} "
+                  f"{sum(1 for r in short_r if r == 1):>8}/{len(short_r)} {blocked:>14}/{len(off)} {ms:>9.1f}")
 
     # ---- Cutoff: uses the best score only, so it doesn't depend on k ----
     default = all_results[500]

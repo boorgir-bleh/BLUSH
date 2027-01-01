@@ -6,6 +6,7 @@ The desktop app (app.py), the website (web/server.py) and the learning scripts a
     2. Chunking      cut text into overlapping pieces
     3. Loaders       turn PDF, Word, PowerPoint, Excel, CSV, text and Markdown into text sections
     4. Vector store  save chunks + embeddings in ChromaDB, skip unchanged files, search with filters
+                     (meaning only, or hybrid: meaning + keywords)
     5. LLM           the one place that talks to Gemini or Claude
 
 How each piece was built, step by step, is in learning/ (step1 ... step7).
@@ -13,8 +14,10 @@ How each piece was built, step by step, is in learning/ (step1 ... step7).
 
 import csv
 import hashlib
+import math
 import os
 import re
+from collections import Counter
 from pathlib import Path
 
 import chromadb
@@ -329,32 +332,107 @@ def index_folder(collection, folder: Path, embedder, chunk_size=500, overlap=50,
     return counts
 
 
-def search(collection, embedder, question, top_k=3, sources=None) -> list[dict]:
-    """Top k chunks for the question, best first. sources limits it to those files."""
+SEARCH_MODES = ("vector", "hybrid")
+RRF_K = 60                      # reciprocal rank fusion constant (60 is the usual value from the original paper)
+BM25_K1, BM25_B = 1.5, 0.75     # standard BM25 settings: word-count saturation, length normalisation
+STOPWORDS = frozenset("""a an the and or but of to in on at for from by with as is are was were be been it its
+this that these those what which who whom how why when where do does did can could would should i you he she
+we they me my your our their about into than then so not no yes there here""".split())
+
+
+def search(collection, embedder, question, top_k=3, sources=None, mode="vector") -> list[dict]:
+    """Top k chunks for the question, best first. sources limits it to those files.
+    mode "hybrid" also ranks by keywords (BM25) and merges the two rankings."""
     query_vector = list(embedder.embed([f"search_query: {question}"]))[0].tolist()
+    if mode == "hybrid":
+        return search_hybrid(collection, query_vector, question, top_k, sources)
     return search_vector(collection, query_vector, top_k, sources)
 
 
+def _to_hits(rows, top_k):
+    """rows: (chunk text, metadata, cosine similarity), best first. With parent-child chunks,
+    several children can share one parent, so keep each parent only once."""
+    hits, seen = [], set()
+    for doc, meta, score in rows:
+        text = meta.get("parent", doc)               # parent-child: hand the AI the bigger passage
+        if (meta["source"], text) in seen:
+            continue
+        seen.add((meta["source"], text))
+        hits.append({"score": score, "text": text, "source": meta["source"],
+                     "location": meta["location"], "matched": doc})
+        if len(hits) == top_k:
+            break
+    return hits
+
+
 def search_vector(collection, query_vector, top_k=3, sources=None) -> list[dict]:
-    """Search with an already-embedded question. With parent-child chunks, several children
-    can share one parent, so we fetch extra results and keep each parent only once."""
+    """Search by meaning with an already-embedded question (ChromaDB's HNSW index)."""
     total = collection.count()
     if total == 0:
         return []
     where = {"source": {"$in": sources}} if sources else None
     result = collection.query(query_embeddings=[query_vector], n_results=min(total, top_k * 4), where=where,
                               include=["documents", "metadatas", "distances"])
-    hits, seen = [], set()
-    for doc, meta, dist in zip(result["documents"][0], result["metadatas"][0], result["distances"][0]):
-        text = meta.get("parent", doc)               # parent-child: hand the AI the bigger passage
-        if (meta["source"], text) in seen:
-            continue
-        seen.add((meta["source"], text))
-        hits.append({"score": 1 - dist, "text": text, "source": meta["source"],
-                     "location": meta["location"], "matched": doc})
-        if len(hits) == top_k:
-            break
-    return hits
+    rows = [(doc, meta, 1 - dist) for doc, meta, dist in
+            zip(result["documents"][0], result["metadatas"][0], result["distances"][0])]
+    return _to_hits(rows, top_k)
+
+
+def tokenize(text: str) -> list[str]:
+    """Lower-case words and numbers, without common filler words."""
+    return [w for w in re.findall(r"[a-z0-9]+", text.lower()) if w not in STOPWORDS]
+
+
+def bm25_scores(query: str, docs: list[str]) -> list[float]:
+    """BM25 keyword score of every doc for the query. Rare words count more (idf), repeats
+    count less and less (k1), and long chunks don't win just by being long (b)."""
+    tokenized = [tokenize(d) for d in docs]
+    n = len(docs)
+    avg_len = sum(len(t) for t in tokenized) / n or 1
+    df = Counter(w for toks in tokenized for w in set(toks))     # how many chunks contain each word
+    query_words = set(tokenize(query))
+    scores = []
+    for toks in tokenized:
+        tf = Counter(toks)
+        s = 0.0
+        for w in query_words & tf.keys():
+            idf = math.log(1 + (n - df[w] + 0.5) / (df[w] + 0.5))
+            s += idf * tf[w] * (BM25_K1 + 1) / (tf[w] + BM25_K1 * (1 - BM25_B + BM25_B * len(toks) / avg_len))
+        scores.append(s)
+    return scores
+
+
+def search_hybrid(collection, query_vector, question, top_k=3, sources=None) -> list[dict]:
+    """Hybrid search: rank every chunk by meaning (cosine) and by keywords (BM25), then merge
+    the two rankings with reciprocal rank fusion: each chunk scores 1/(60 + rank) in each list.
+    A chunk near the top of either list rises; one near the top of both wins.
+    The hit's "score" stays the cosine similarity, so the cutoff means the same as before."""
+    where = {"source": {"$in": sources}} if sources else None
+    got = collection.get(where=where, include=["documents", "metadatas", "embeddings"])
+    docs, metas = got["documents"], got["metadatas"]
+    if not docs:
+        return []
+    # Cosine similarity with every chunk. Exact, and fast for a personal library of a few thousand chunks.
+    q = [x / math.sqrt(sum(v * v for v in query_vector)) for x in query_vector]
+    cos = []
+    for emb in got["embeddings"]:
+        norm = math.sqrt(sum(float(v) * float(v) for v in emb)) or 1
+        cos.append(sum(float(a) * b for a, b in zip(emb, q)) / norm)
+    keyword = bm25_scores(question, docs)
+
+    fused = [0.0] * len(docs)
+    for i, rank in _ranks(cos).items():
+        fused[i] += 1 / (RRF_K + rank)
+    for i, rank in _ranks(keyword).items():
+        if keyword[i] > 0:                           # no shared words: no keyword vote
+            fused[i] += 1 / (RRF_K + rank)
+    order = sorted(range(len(docs)), key=lambda i: fused[i], reverse=True)
+    return _to_hits([(docs[i], metas[i], cos[i]) for i in order], top_k)
+
+
+def _ranks(values):
+    """{index: 1-based rank}, highest value first."""
+    return {i: r for r, i in enumerate(sorted(range(len(values)), key=lambda i: values[i], reverse=True), start=1)}
 
 
 # ============================================================ 5. LLM
