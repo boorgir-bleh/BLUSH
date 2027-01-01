@@ -75,9 +75,9 @@ GEMINI_MODELS = [               # (model id, label) shown in Settings > General
 CHUNKING_STRATEGIES = [          # (id, label, available yet?)
     ("fixed", "Fixed size with overlap", True),
     ("recursive", "Recursive (paragraphs, then sentences)", False),
-    ("semantic", "Semantic (split where the meaning changes)", False),
+    ("semantic", "Semantic (split where the meaning changes)", True),
     ("structure", "By structure (headings, slides, pages)", False),
-    ("parent_child", "Parent-child (small chunks, big context)", False),
+    ("parent_child", "Parent-child (search small chunks, send the bigger passage)", True),
 ]
 
 
@@ -811,7 +811,7 @@ class BlushWindow(QMainWindow):
 
     def reindex(self):
         s = self.settings
-        return core.index_folder(self.collection, LIBRARY, self.embedder, s["chunk_size"], s["overlap"])
+        return core.index_folder(self.collection, LIBRARY, self.embedder, s["chunk_size"], s["overlap"], s["chunking"])
 
     def after_index(self, counts):
         was_checked = {self.library.item(i).data(Qt.UserRole): self.library.item(i).checkState()

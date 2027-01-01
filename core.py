@@ -14,6 +14,7 @@ How each piece was built, step by step, is in learning/ (step1 ... step7).
 import csv
 import hashlib
 import os
+import re
 from pathlib import Path
 
 import chromadb
@@ -68,6 +69,67 @@ def chunk_text(text: str, chunk_size: int = 500, overlap: int = 50) -> list[str]
         chunks.append(text[start:end])
         start += step
     return chunks
+
+
+# ------------------------------------------------------------ chunking strategies
+# Picked in the desktop app under Settings > Developer. The website always uses "fixed".
+# Explained in docs/07 Chunking strategies.md.
+STRATEGIES = ("fixed", "semantic", "parent_child")
+SEMANTIC_BREAK_PERCENTILE = 25   # split at the 25% of sentence gaps where the meaning changes most
+
+
+def sentence_spans(text: str) -> list[tuple[int, int]]:
+    """(start, end) of each sentence. Spans, not strings, so every chunk is an exact
+    slice of the original text and the source pane can still find and highlight it."""
+    spans, start = [], 0
+    for m in re.finditer(r"(?<=[.!?])\s+|\n\s*\n|\n(?=\s*[-*•\d])", text):
+        if text[start:m.start()].strip():
+            spans.append((start, m.start()))
+        start = m.end()
+    if text[start:].strip():
+        spans.append((start, len(text)))
+    return spans
+
+
+def semantic_chunks(text: str, embedder, max_size: int = 500, overlap: int = 50) -> list[str]:
+    """Split where the topic changes: embed every sentence, compare each with the next
+    (cosine similarity), and cut at the biggest drops. A chunk also ends at max_size."""
+    import numpy as np
+    spans = sentence_spans(text)
+    if len(spans) < 3:                                   # too short to find a topic change
+        return chunk_text(text, max_size, overlap)
+    vectors = np.array(list(embedder.embed([f"clustering: {text[a:b]}" for a, b in spans])))
+    vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
+    similarity = (vectors[:-1] * vectors[1:]).sum(axis=1)   # sentence i vs sentence i+1
+    threshold = np.percentile(similarity, SEMANTIC_BREAK_PERCENTILE)
+
+    chunks, start = [], spans[0][0]
+    for i in range(1, len(spans)):
+        topic_changed = similarity[i - 1] < threshold
+        too_long = spans[i][1] - start > max_size
+        if topic_changed or too_long:
+            chunks.append(text[start:spans[i - 1][1]])
+            start = spans[i][0]
+    chunks.append(text[start:spans[-1][1]])
+    # A single sentence longer than max_size still has to be cut by size.
+    return [piece for c in chunks for piece in (chunk_text(c, max_size, overlap) if len(c) > max_size else [c])]
+
+
+def parent_child_chunks(text: str, chunk_size: int = 500, overlap: int = 50) -> list[tuple[str, str]]:
+    """(child, parent) pairs. Parents are normal chunks; each is cut into ~3 small children.
+    The small child is what gets searched (precise match); the parent is what the AI reads (context)."""
+    child_size, child_overlap = max(100, chunk_size // 3), overlap // 3
+    return [(child, parent) for parent in chunk_text(text, chunk_size, overlap)
+            for child in chunk_text(parent, child_size, child_overlap)]
+
+
+def make_chunks(text: str, strategy: str, chunk_size: int, overlap: int, embedder) -> list[dict]:
+    """One list for every strategy: {"text": what gets embedded, "parent": what the AI reads, or None}."""
+    if strategy == "semantic":
+        return [{"text": c, "parent": None} for c in semantic_chunks(text, embedder, chunk_size, overlap)]
+    if strategy == "parent_child":
+        return [{"text": c, "parent": p} for c, p in parent_child_chunks(text, chunk_size, overlap)]
+    return [{"text": c, "parent": None} for c in chunk_text(text, chunk_size, overlap)]
 
 
 # ============================================================ 3. Loaders (learning/step5)
@@ -205,10 +267,12 @@ def open_collection(db_folder: Path = DB_FOLDER):
     )
 
 
-def fingerprint(path: Path, chunk_size: int, overlap: int) -> str:
+def fingerprint(path: Path, chunk_size: int, overlap: int, strategy: str = "fixed") -> str:
     """Changes if the file's content changes OR the chunk settings change."""
     h = hashlib.sha256(path.read_bytes())
     h.update(f"|{chunk_size}|{overlap}".encode())
+    if strategy != "fixed":                  # so libraries indexed before strategies existed stay valid
+        h.update(f"|{strategy}".encode())
     return h.hexdigest()
 
 
@@ -218,7 +282,7 @@ def stored_fingerprints(collection) -> dict:
     return {m["source"]: m["fingerprint"] for m in result["metadatas"]}
 
 
-def index_folder(collection, folder: Path, embedder, chunk_size=500, overlap=50) -> dict:
+def index_folder(collection, folder: Path, embedder, chunk_size=500, overlap=50, strategy="fixed") -> dict:
     """Bring the database in line with the folder. Returns counts for printing."""
     counts = {"added": 0, "updated": 0, "unchanged": 0, "removed": 0, "chunks_embedded": 0}
     old = stored_fingerprints(collection)
@@ -228,7 +292,7 @@ def index_folder(collection, folder: Path, embedder, chunk_size=500, overlap=50)
         if path.suffix.lower() not in SUPPORTED:
             continue
         on_disk.add(path.name)
-        fp = fingerprint(path, chunk_size, overlap)
+        fp = fingerprint(path, chunk_size, overlap, strategy)
 
         if old.get(path.name) == fp:
             counts["unchanged"] += 1
@@ -242,10 +306,12 @@ def index_folder(collection, folder: Path, embedder, chunk_size=500, overlap=50)
         # Same as Step 5: load the file in sections, chunk inside each section.
         texts, metadatas = [], []
         for section in load_file(path):
-            for piece in chunk_text(section["text"], chunk_size, overlap):
-                texts.append(piece)
-                metadatas.append({"source": path.name, "location": section["location"],
-                                  "fingerprint": fp})
+            for piece in make_chunks(section["text"], strategy, chunk_size, overlap, embedder):
+                texts.append(piece["text"])
+                meta = {"source": path.name, "location": section["location"], "fingerprint": fp}
+                if piece["parent"]:
+                    meta["parent"] = piece["parent"]     # parent-child: the passage the AI will read
+                metadatas.append(meta)
         if not texts:
             print(f"  {path.name}: no text found (a scanned PDF?), skipped")
             continue
@@ -266,13 +332,29 @@ def index_folder(collection, folder: Path, embedder, chunk_size=500, overlap=50)
 def search(collection, embedder, question, top_k=3, sources=None) -> list[dict]:
     """Top k chunks for the question, best first. sources limits it to those files."""
     query_vector = list(embedder.embed([f"search_query: {question}"]))[0].tolist()
+    return search_vector(collection, query_vector, top_k, sources)
+
+
+def search_vector(collection, query_vector, top_k=3, sources=None) -> list[dict]:
+    """Search with an already-embedded question. With parent-child chunks, several children
+    can share one parent, so we fetch extra results and keep each parent only once."""
+    total = collection.count()
+    if total == 0:
+        return []
     where = {"source": {"$in": sources}} if sources else None
-    result = collection.query(query_embeddings=[query_vector], n_results=top_k, where=where,
+    result = collection.query(query_embeddings=[query_vector], n_results=min(total, top_k * 4), where=where,
                               include=["documents", "metadatas", "distances"])
-    return [
-        {"score": 1 - dist, "text": doc, "source": meta["source"], "location": meta["location"]}
-        for doc, meta, dist in zip(result["documents"][0], result["metadatas"][0], result["distances"][0])
-    ]
+    hits, seen = [], set()
+    for doc, meta, dist in zip(result["documents"][0], result["metadatas"][0], result["distances"][0]):
+        text = meta.get("parent", doc)               # parent-child: hand the AI the bigger passage
+        if (meta["source"], text) in seen:
+            continue
+        seen.add((meta["source"], text))
+        hits.append({"score": 1 - dist, "text": text, "source": meta["source"],
+                     "location": meta["location"], "matched": doc})
+        if len(hits) == top_k:
+            break
+    return hits
 
 
 # ============================================================ 5. LLM

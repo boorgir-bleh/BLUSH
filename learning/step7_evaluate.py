@@ -23,6 +23,7 @@ from pathlib import Path as _Path
 _sys.path.insert(0, str(_Path(__file__).resolve().parent.parent))   # so these scripts can use ../core.py
 
 import json
+import time
 from pathlib import Path
 
 import chromadb
@@ -44,14 +45,16 @@ def is_right(hit, q):
 
 
 def run_questions(collection, questions, q_vectors, n):
-    """For each question, the top n hits as {score, text, source}."""
-    results = []
-    for vec in q_vectors:
-        r = collection.query(query_embeddings=[vec], n_results=n,
-                             include=["documents", "metadatas", "distances"])
-        results.append([{"score": 1 - d, "text": t, "source": m["source"]}
-                        for t, m, d in zip(r["documents"][0], r["metadatas"][0], r["distances"][0])])
-    return results
+    """For each question, the top n hits as {score, text, source}. Uses the app's own
+    search, so parent-child results are scored on the parent passage the AI would read."""
+    return [store.search_vector(collection, vec, n) for vec in q_vectors]
+
+
+def score(questions, results):
+    """hit@k for each k, and MRR, over the answerable questions."""
+    ranks = [rank_of_right(res, q) for q, res in zip(questions, results) if q["source"]]
+    hits = [sum(1 for r in ranks if r and r <= k) for k in K_VALUES]
+    return ranks, hits, sum(1 / r for r in ranks if r) / len(ranks)
 
 
 def rank_of_right(hits, q):
@@ -83,11 +86,25 @@ def main() -> None:
         results = run_questions(col, questions, q_vectors, max_k)
         all_results[size] = results
 
-        ranks = [rank_of_right(res, q) for q, res in zip(questions, results) if q["source"]]
-        hits = [sum(1 for r in ranks if r and r <= k) for k in K_VALUES]
-        mrr = sum(1 / r for r in ranks if r) / len(ranks)
+        ranks, hits, mrr = score(questions, results)
         print(f"{size:>8}/{overlap:<3} {col.count():>7} "
               + " ".join(f"{h:>4}/{len(ranks):<2}" for h in hits) + f" {mrr:>6.2f}")
+
+    # ---- Chunking strategies at the same size (500/50) ----
+    print("\n=== Chunking strategy (500/50) ===")
+    print(f"{'strategy':>13} {'chunks':>7} {'index s':>8} " + " ".join(f"{'hit@'+str(k):>7}" for k in K_VALUES)
+          + f" {'MRR':>6} {'off-topic blocked':>18}")
+    for strategy in store.STRATEGIES:
+        col = client.get_or_create_collection(f"eval_{strategy}", metadata={"hnsw:space": "cosine"},
+                                              embedding_function=None)
+        t0 = time.time()
+        store.index_folder(col, DOCUMENTS, embedder, 500, 50, strategy)
+        seconds = time.time() - t0
+        results = run_questions(col, questions, q_vectors, max_k)
+        ranks, hits, mrr = score(questions, results)
+        blocked = sum(1 for q, r in zip(questions, results) if not q["source"] and r[0]["score"] < MIN_SCORE)
+        print(f"{strategy:>13} {col.count():>7} {seconds:>8.1f} "
+              + " ".join(f"{h:>4}/{len(ranks):<2}" for h in hits) + f" {mrr:>6.2f} {blocked:>12}/{len(unanswerable)}")
 
     # ---- Cutoff: uses the best score only, so it doesn't depend on k ----
     default = all_results[500]

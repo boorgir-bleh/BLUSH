@@ -23,6 +23,14 @@ answering   question ─► embed ─► top 3 chunks (ticked files only)
 
 Unchanged files are skipped on re-index using a SHA-256 fingerprint of the file and the chunk settings.
 
+## Chunking strategies
+
+The desktop app offers three strategies under Settings > Developer:
+
+- **Fixed size:** 500 characters with 50 overlap (the default)
+- **Semantic:** embed each sentence and cut where neighbouring sentences' similarity drops most (lowest 25%), capped at 500 characters
+- **Parent-child:** search small ~166-character children for precision, but send the AI their 500-character parent for context, with duplicate parents merged
+
 ## Project layout
 
 | Path | What it is |
@@ -46,6 +54,14 @@ python -m venv .venv
 ## Evaluation
 
 `learning/step7_evaluate.py` runs 20 answerable and 6 unanswerable questions across chunk sizes, top-k values and cutoffs. With 500-character chunks: hit@1 19/20, hit@3 19/20, hit@5 20/20, MRR 0.96. The 0.58 cutoff blocks 5 of 6 off-topic questions and none of the real ones.
+
+| Strategy (500/50) | Chunks | hit@1 | hit@3 | MRR |
+| --- | --- | --- | --- | --- |
+| Fixed | 18 | 19/20 | 19/20 | 0.96 |
+| Semantic | 22 | 16/20 | 19/20 | 0.89 |
+| Parent-child | 31 | 19/20 | 19/20 | 0.96 |
+
+On these short, well-structured sample documents, fixed-size chunking is as good or better. The loaders already split by page, slide, row and heading, so semantic splitting has little left to find. The website therefore keeps fixed-size, and the others stay options for long, unstructured documents.
 
 ## Website security
 
