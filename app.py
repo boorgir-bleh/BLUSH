@@ -65,7 +65,11 @@ DEFAULTS = {
     "top_k": 3,
     "min_score": 0.58,
     "debug": False,
+    # Layout: whether the side cards are open (the collapse buttons)
+    "left_open": True,
+    "right_open": True,
 }
+SIDE_WIDTH = 300    # both side cards are this wide, so the chat card sits exactly in the middle
 
 GEMINI_MODELS = [               # (model id, label) shown in Settings > General
     ("gemini-3.8-flash", "3.8 Flash: best quality, often busy"),
@@ -222,7 +226,12 @@ def stylesheet(c: dict) -> str:
     return f"""
     QWidget {{ font-family: {FONT}; font-size: 10pt; color: {c['text']}; }}
     QMainWindow, QDialog, QWizard, QWizardPage {{ background: {c['bg']}; }}
-    QFrame#panel {{ background: {c['panel']}; border: none; border-radius: 16px; }}
+    QFrame#panel {{ background: {c['panel']}; border: none; border-radius: 20px; }}
+    QFrame#hero {{ background: {c['panel_alt']}; border: none; border-radius: 18px; }}
+    QLabel#heroTitle {{ font-size: 18pt; font-weight: 700; }}
+    QFrame#divider {{ background: {c['border']}; border: none; }}
+    QFrame#askbar {{ border: 1px solid {c['glass_edge']}; border-radius: 26px;
+        background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {c['glass_top']}, stop:1 {c['glass_bottom']}); }}
     QLabel#title {{ font-size: 17pt; font-weight: 700; }}
     QLabel#subtitle {{ color: {c['muted']}; font-size: 9pt; }}
     QLabel#heading {{ font-size: 10.5pt; font-weight: 600; }}
@@ -239,10 +248,8 @@ def stylesheet(c: dict) -> str:
     QComboBox QAbstractItemView {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: 8px;
         selection-background-color: {c['accent']}; selection-color: {c['accent_text']}; }}
     QSpinBox, QDoubleSpinBox {{ min-height: 26px; }}
-    QLineEdit#ask {{
-        padding: 12px 18px; border-radius: 22px; font-size: 10.5pt; border: 1px solid {c['glass_edge']};
-        background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {c['glass_top']}, stop:1 {c['glass_bottom']}); }}
-    QLineEdit#ask:focus {{ border: 1px solid {c['accent']}; }}
+    QLineEdit#ask {{ padding: 8px 0; font-size: 10.5pt; border: none; background: transparent; }}
+    QLineEdit#ask:focus {{ border: none; }}
     QPushButton {{ font-size: 9.5pt; font-weight: 500; background: {c['panel_alt']}; border: none;
         border-radius: 10px; padding: 8px 14px; }}
     QPushButton:hover {{ background: {c['border']}; }}
@@ -250,7 +257,12 @@ def stylesheet(c: dict) -> str:
     QPushButton#primary {{ background: {c['accent']}; color: {c['accent_text']}; }}
     QPushButton#primary:hover {{ background: {c['accent']}; border: 1px solid {c['glass_edge']}; }}
     QPushButton#primary:disabled {{ background: {c['panel_alt']}; color: {c['muted']}; }}
-    QPushButton#send {{ background: {c['accent']}; color: {c['accent_text']}; border-radius: 22px;
+    QPushButton#pill {{ border-radius: 14px; padding: 8px 12px; min-height: 18px; background: {c['panel_alt']}; }}
+    QPushButton#pill:hover {{ background: {c['border']}; }}
+    QPushButton#icon {{ background: transparent; border-radius: 14px; padding: 0; font-size: 14pt; color: {c['muted']}; }}
+    QPushButton#icon:hover {{ background: {c['panel_alt']}; color: {c['text']}; }}
+    QCheckBox {{ color: {c['muted']}; spacing: 8px; }}
+    QPushButton#send {{ background: {c['accent']}; color: {c['accent_text']}; border-radius: 20px;
         font-size: 13pt; font-weight: 600; padding: 0; }}
     QPushButton#send:disabled {{ background: {c['panel_alt']}; color: {c['muted']}; }}
     QPushButton#ghost {{ background: transparent; border: none; color: {c['muted']}; padding: 4px 8px; }}
@@ -679,19 +691,27 @@ class BlushWindow(QMainWindow):
         self.pool = QThreadPool()
         self.pool.setMaxThreadCount(1)             # the model and database aren't shared between threads
 
+        # Three cards side by side: library | chat | source. The side cards have the same
+        # width, so the chat is centred. Collapsing a side card leaves a slim rail with a button.
         root = QWidget()
         outer = QVBoxLayout(root)
-        outer.setContentsMargins(16, 12, 16, 8)
+        outer.setContentsMargins(16, 12, 16, 4)
+        outer.setSpacing(12)
         outer.addLayout(self.build_top_bar())
-        splitter = QSplitter()
-        splitter.setHandleWidth(12)
-        splitter.addWidget(self.build_left())
-        splitter.addWidget(self.build_chat())
-        splitter.addWidget(self.build_source())
-        splitter.setSizes([290, 600, 470])
-        splitter.setStretchFactor(1, 1)
-        outer.addWidget(splitter, 1)
+        cards = QHBoxLayout()
+        cards.setSpacing(12)
+        self.left_card, self.source_card = self.build_left(), self.build_source()
+        self.left_rail = self.build_rail("›", "Show the library", lambda: self.show_side("left", True))
+        self.right_rail = self.build_rail("‹", "Show the source", lambda: self.show_side("right", True))
+        for card in (self.left_card, self.source_card):
+            card.setFixedWidth(SIDE_WIDTH)
+        for w, stretch in [(self.left_rail, 0), (self.left_card, 0), (self.build_chat(), 1),
+                           (self.source_card, 0), (self.right_rail, 0)]:
+            cards.addWidget(w, stretch)
+        outer.addLayout(cards, 1)
         self.setCentralWidget(root)
+        self.show_side("left", self.settings["left_open"], save=False)
+        self.show_side("right", self.settings["right_open"], save=False)
 
         self.refresh_chat_list()
         self.open_chat(0 if self.chats else None)
@@ -715,38 +735,76 @@ class BlushWindow(QMainWindow):
         bar.addWidget(settings_btn)
         return bar
 
-    def build_left(self):
-        left = QSplitter(Qt.Vertical)
-        left.setHandleWidth(12)
-
-        lib, lay = panel()
+    def card_head(self, title, collapse_text=None, collapse_tip="", on_collapse=None):
+        """A card's heading row: title on the left, optional collapse button on the right."""
         head = QHBoxLayout()
-        head.addWidget(text_label("Library", "heading"))
+        head.addWidget(text_label(title, "heading"))
         head.addStretch()
+        if collapse_text:
+            btn = QPushButton(collapse_text)
+            btn.setObjectName("icon")
+            btn.setToolTip(collapse_tip)
+            btn.setFixedSize(30, 30)
+            btn.clicked.connect(on_collapse)
+            head.addWidget(btn)
+        return head
+
+    def build_rail(self, arrow, tip, on_click):
+        rail = QFrame()
+        rail.setObjectName("panel")
+        rail.setFixedWidth(44)
+        lay = QVBoxLayout(rail)
+        lay.setContentsMargins(6, 12, 6, 12)
+        btn = QPushButton(arrow)
+        btn.setObjectName("icon")
+        btn.setToolTip(tip)
+        btn.setFixedSize(30, 30)
+        btn.clicked.connect(on_click)
+        lay.addWidget(btn, 0, Qt.AlignHCenter)
+        lay.addStretch()
+        return rail
+
+    def build_left(self):
+        card, lay = panel()
+        lay.setSpacing(10)
+        head = self.card_head("Library", "‹", "Hide the library", lambda: self.show_side("left", False))
         self.library_count = text_label("", "hint")
-        head.addWidget(self.library_count)
+        head.insertWidget(1, self.library_count)
+        head.insertSpacing(1, 8)
         lay.addLayout(head)
+
+        row = QHBoxLayout()
+        add_btn = QPushButton("+  Add files")
+        add_btn.setObjectName("pill")
+        add_btn.clicked.connect(self.pick_files)
+        remove_btn = QPushButton("Remove")
+        remove_btn.setObjectName("pill")
+        remove_btn.clicked.connect(self.remove_selected)
+        row.addWidget(add_btn, 1)
+        row.addWidget(remove_btn, 1)
+        lay.addLayout(row)
+
+        self.select_all = QCheckBox("Select all")
+        self.select_all.clicked.connect(self.toggle_all)
+        self.select_all.setContentsMargins(6, 0, 0, 0)
+        lay.addWidget(self.select_all)
+
         self.library = QListWidget()
         self.library.setContextMenuPolicy(Qt.CustomContextMenu)
         self.library.customContextMenuRequested.connect(self.library_menu)
+        self.library.itemChanged.connect(lambda _item: self.update_counts())
         empty = text_label("Drop files here\n\nPDF · Word · PowerPoint · Excel · CSV · Text · Markdown", "hint")
         empty.setAlignment(Qt.AlignCenter)
         self.library_stack = QStackedWidget()
         self.library_stack.addWidget(empty)
         self.library_stack.addWidget(self.library)
-        lay.addWidget(self.library_stack, 1)
-        row = QHBoxLayout()
-        add_btn = QPushButton("+  Add files")
-        add_btn.setObjectName("primary")
-        add_btn.clicked.connect(self.pick_files)
-        remove_btn = QPushButton("Remove")
-        remove_btn.clicked.connect(self.remove_selected)
-        row.addWidget(add_btn, 1)
-        row.addWidget(remove_btn)
-        lay.addLayout(row)
-        left.addWidget(lib)
+        lay.addWidget(self.library_stack, 3)
 
-        chats, lay = panel()
+        line = QFrame()
+        line.setObjectName("divider")
+        line.setFixedHeight(1)
+        lay.addWidget(line)
+
         head = QHBoxLayout()
         head.addWidget(text_label("Chats", "heading"))
         head.addStretch()
@@ -759,42 +817,84 @@ class BlushWindow(QMainWindow):
         self.chat_list.itemClicked.connect(lambda item: self.open_chat(item.data(Qt.UserRole)))
         self.chat_list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.chat_list.customContextMenuRequested.connect(self.chat_menu)
-        lay.addWidget(self.chat_list, 1)
-        left.addWidget(chats)
-        left.setSizes([440, 300])
-        return left
+        lay.addWidget(self.chat_list, 2)
+        return card
 
     def build_chat(self):
-        frame, lay = panel()
-        self.chat_title = text_label("New chat", "heading")
-        lay.addWidget(self.chat_title)
+        card, lay = panel()
+        lay.setContentsMargins(20, 16, 20, 16)
+        lay.setSpacing(12)
+        hero = QFrame()                              # the header card: chat title and sources
+        hero.setObjectName("hero")
+        hero_lay = QVBoxLayout(hero)
+        hero_lay.setContentsMargins(22, 18, 22, 18)
+        hero_lay.setSpacing(4)
+        self.chat_title = text_label("New chat", "heroTitle")
+        self.chat_meta = text_label("", "hint")
+        hero_lay.addWidget(self.chat_title)
+        hero_lay.addWidget(self.chat_meta)
+        lay.addWidget(hero)
+
         self.chat = QTextBrowser()
         self.chat.setOpenLinks(False)              # citation clicks are handled by open_citation
         self.chat.anchorClicked.connect(lambda url: self.open_citation(*map(int, url.toString().split(":")[1:])))
         lay.addWidget(self.chat, 1)
-        row = QHBoxLayout()
+
+        bar = QFrame()                               # the floating pill chat bar
+        bar.setObjectName("askbar")
+        bar_lay = QHBoxLayout(bar)
+        bar_lay.setContentsMargins(18, 6, 6, 6)
+        bar_lay.setSpacing(8)
         self.question = QLineEdit()
         self.question.setObjectName("ask")
         self.question.setPlaceholderText("Ask about your documents")
         self.question.returnPressed.connect(self.ask)
+        self.sources_label = text_label("", "hint")
+        self.sources_label.setWordWrap(False)
         self.send_btn = QPushButton("↑")
         self.send_btn.setObjectName("send")
         self.send_btn.setToolTip("Ask (Enter)")
-        self.send_btn.setFixedSize(44, 44)
+        self.send_btn.setFixedSize(40, 40)
         self.send_btn.clicked.connect(self.ask)
-        row.addWidget(self.question, 1)
-        row.addWidget(self.send_btn)
-        lay.addLayout(row)
-        return frame
+        bar_lay.addWidget(self.question, 1)
+        bar_lay.addWidget(self.sources_label)
+        bar_lay.addWidget(self.send_btn)
+        lay.addWidget(bar)
+        return card
 
     def build_source(self):
-        frame, lay = panel()
-        lay.addWidget(text_label("Source", "heading"))
+        card, lay = panel()
+        lay.addLayout(self.card_head("Source", "›", "Hide the source", lambda: self.show_side("right", False)))
         self.source_where = text_label("Click a citation number in an answer to see where it came from.", "hint")
         lay.addWidget(self.source_where)
         self.source = QTextBrowser()
         lay.addWidget(self.source, 1)
-        return frame
+        return card
+
+    def show_side(self, side, visible, save=True):
+        card, rail = (self.left_card, self.left_rail) if side == "left" else (self.source_card, self.right_rail)
+        card.setVisible(visible)
+        rail.setVisible(not visible)
+        self.settings[f"{side}_open"] = visible
+        if save:
+            save_settings(self.settings)
+
+    def toggle_all(self):
+        everything_ticked = all(self.library.item(i).checkState() == Qt.Checked for i in range(self.library.count()))
+        self.tick_all(Qt.Unchecked if everything_ticked else Qt.Checked)
+
+    def update_counts(self):
+        """The source count in the chat bar and header, and the Select all box."""
+        total = self.library.count()
+        ticked = len(self.checked_files())
+        self.sources_label.setText(f"{ticked} source{'' if ticked == 1 else 's'}")
+        when = (time.strftime("%d %b %Y", time.localtime(self.chats[self.chat_index]["created"]))
+                if self.chat_index is not None else "New chat")
+        self.chat_meta.setText(f"{ticked} of {total} sources ticked  ·  {when}")
+        self.select_all.blockSignals(True)
+        self.select_all.setCheckState(Qt.Checked if total and ticked == total
+                                      else Qt.Unchecked if ticked == 0 else Qt.PartiallyChecked)
+        self.select_all.blockSignals(False)
 
     # ----- small helpers -----
 
@@ -885,9 +985,10 @@ class BlushWindow(QMainWindow):
             item.setCheckState(was_checked.get(name, Qt.Checked))   # new files start ticked
             self.library.addItem(item)
         self.library_stack.setCurrentIndex(1 if per_file else 0)
-        self.library_count.setText(f"{len(per_file)} files")
+        self.library_count.setText(f"{len(per_file)} file{'' if len(per_file) == 1 else 's'}")
+        self.update_counts()
         done = f"Embedded {counts['chunks_embedded']} new chunks. " if counts["chunks_embedded"] else ""
-        self.set_busy(False, f"{done}{len(per_file)} files, {self.collection.count()} chunks. Ready.")
+        self.set_busy(False, f"{done}{len(per_file)} file{'' if len(per_file) == 1 else 's'}, {self.collection.count()} chunks. Ready.")
 
     # ----- adding and removing files -----
 
@@ -972,6 +1073,7 @@ class BlushWindow(QMainWindow):
         self.source.clear()
         self.source_where.setText("Click a citation number in an answer to see where it came from.")
         self.refresh_chat_list()
+        self.update_counts()
         self.render_chat()
 
     def chat_menu(self, pos):
@@ -1006,6 +1108,7 @@ class BlushWindow(QMainWindow):
             self.chat_index = 0
             self.chat_title.setText(title)
             self.refresh_chat_list()
+            self.update_counts()
         self.notes = []
         self.question.clear()
         chat = self.chats[self.chat_index]
@@ -1104,6 +1207,8 @@ class BlushWindow(QMainWindow):
             return
         hit = messages[message_index]["hits"][chunk_number - 1]
         self.current_citation = (message_index, chunk_number)
+        if not self.source_card.isVisible():
+            self.show_side("right", True)
         path = LIBRARY / hit["source"]
         self.source_where.setText(f"{hit['source']}  ·  {hit['location']}")
         if not path.exists():

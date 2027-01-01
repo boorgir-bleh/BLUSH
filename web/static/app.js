@@ -8,7 +8,7 @@ const state = {
   busy: false,
   unticked: new Set(JSON.parse(sessionStorage.getItem("blush-unticked") || "[]")),
 };
-const prefs = Object.assign({ theme: "dark", top_k: 3, min_score: 0.58, debug: false },
+const prefs = Object.assign({ theme: "dark", top_k: 3, min_score: 0.58, debug: false, left_open: true, right_open: true },
                             JSON.parse(localStorage.getItem("blush-prefs") || "{}"));
 
 // ---------- helpers ----------
@@ -79,6 +79,7 @@ function renderLibrary(info) {
     box.onchange = () => {
       box.checked ? state.unticked.delete(f.name) : state.unticked.add(f.name);
       sessionStorage.setItem("blush-unticked", JSON.stringify([...state.unticked]));
+      updateCounts();
     };
     const ext = f.name.split(".").pop().toUpperCase();
     const remove = el("button", "ghost remove", "✕");
@@ -90,11 +91,31 @@ function renderLibrary(info) {
     list.append(li);
   }
   $("empty-library").hidden = info.files.length > 0;
+  $("select-all-row").hidden = info.files.length === 0;
+  updateCounts();
   $("usage").textContent = info.files.length ? `${info.used_mb < 0.1 ? "<0.1" : info.used_mb} / ${info.max_mb} MB` : "";
   $("privacy").textContent =
     `Private to you, deleted after ${info.session_hours} hours idle. Your question and the matching ` +
     `passages go to Google Gemini, which may use them, so don't upload confidential files.`;
 }
+
+// The source count in the chat bar and header, the "Select all" box, and the header title.
+function updateCounts() {
+  const total = library.files.length, ticked = tickedFiles().length;
+  $("source-count").textContent = total ? `${ticked} source${ticked === 1 ? "" : "s"}` : "";
+  const today = new Date().toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+  $("chat-meta").textContent = total ? `${ticked} of ${total} source${total === 1 ? "" : "s"} ticked · ${today}` : `No sources yet · ${today}`;
+  const all = $("select-all");
+  all.checked = total > 0 && ticked === total;
+  all.indeterminate = ticked > 0 && ticked < total;
+  const first = state.messages.find((m) => m.role === "user");
+  $("chat-title").textContent = first ? first.text : "New chat";
+}
+$("select-all").onchange = (e) => {
+  state.unticked = e.target.checked ? new Set() : new Set(library.files.map((f) => f.name));
+  sessionStorage.setItem("blush-unticked", JSON.stringify([...state.unticked]));
+  renderLibrary(library);
+};
 
 function tickedFiles() {
   return library.files.map((f) => f.name).filter((n) => !state.unticked.has(n));
@@ -224,6 +245,7 @@ function bubble(role, ...children) {
 }
 
 function renderChat(thinking = false) {
+  updateCounts();
   const chat = $("chat");
   chat.replaceChildren();
   if (!state.messages.length && !thinking) chat.append(welcome());
@@ -350,22 +372,34 @@ api("/api/info").then((i) => {
   }
 }).catch(() => {});
 
-// ---------- drawers (source on the right, library on small screens) ----------
+// ---------- side cards ----------
+// Wide screens: the library and source are cards that can collapse to a slim rail.
+// Narrow screens: they slide in as drawers over the chat.
+const narrow = (px) => matchMedia(`(max-width: ${px}px)`).matches;
+function showSide(side, open) {
+  document.body.classList.toggle(`${side}-collapsed`, !open);
+  prefs[`${side}_open`] = open;
+  savePrefs();
+}
 function openDrawer(id) {
+  if (id === "source-panel" && !narrow(1099)) { showSide("right", true); return; }
   $(id).classList.add("open");
-  if (id === "source-panel") document.body.classList.add("source-open");
-  if (id === "sidebar" || matchMedia("(max-width: 860px)").matches) $("scrim").hidden = false;
+  $("scrim").hidden = false;
 }
 function closeDrawers() {
   $("source-panel").classList.remove("open");
-  document.body.classList.remove("source-open");
   $("sidebar").classList.remove("open");
   $("scrim").hidden = true;
 }
-$("close-source").onclick = closeDrawers;
+$("close-source").onclick = () => (narrow(1099) ? closeDrawers() : showSide("right", false));
+$("collapse-left").onclick = () => showSide("left", false);
+$("left-rail").onclick = () => showSide("left", true);
+$("right-rail").onclick = () => showSide("right", true);
 $("scrim").onclick = closeDrawers;
 $("menu-btn").onclick = () => openDrawer("sidebar");
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawers(); });
+document.body.classList.toggle("left-collapsed", !prefs.left_open);
+document.body.classList.toggle("right-collapsed", !prefs.right_open);
 
 // ---------- start ----------
 applyTheme(prefs.theme);
