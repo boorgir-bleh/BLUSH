@@ -1,15 +1,21 @@
 // Blush on the web: the browser side. It talks to server.py through small JSON requests.
 // Text from documents and answers is always inserted with textContent (never innerHTML),
 // so a document can't inject code into the page.
+//
+// Sections: helpers · theme and settings · library · chat · source · side cards ·
+//           command palette and keyboard shortcuts · start
 
 const $ = (id) => document.getElementById(id);
 const state = {
   messages: JSON.parse(sessionStorage.getItem("blush-chat") || "[]"),   // this tab's chat
   busy: false,
+  rendered: 0,              // messages already on screen, so only new ones animate in
+  uploading: [],            // names of files being indexed right now
   unticked: new Set(JSON.parse(sessionStorage.getItem("blush-unticked") || "[]")),
 };
 const prefs = Object.assign({ theme: "dark", top_k: 3, min_score: 0.58, debug: false, left_open: true, right_open: true },
                             JSON.parse(localStorage.getItem("blush-prefs") || "{}"));
+const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform);
 
 // ---------- helpers ----------
 function el(tag, cls, text) {
@@ -18,12 +24,35 @@ function el(tag, cls, text) {
   if (text !== undefined) e.textContent = text;
   return e;
 }
-function toast(text) {
-  const t = $("toast");
-  t.textContent = text;
-  t.hidden = false;
-  clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => (t.hidden = true), 5000);
+function icon(path) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("class", "ic");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  p.setAttribute("d", path);
+  svg.append(p);
+  return svg;
+}
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+// Toasts stack at the bottom. kind: "info" | "success" | "error" | "loading".
+// A loading toast stays until you call .update() on it with a final kind.
+function toast(text, kind = "info") {
+  const t = el("div", `toast ${kind}`, text);
+  $("toasts").append(t);
+  const leave = (ms) => {
+    clearTimeout(t.timer);
+    t.timer = setTimeout(() => { t.classList.add("leaving"); setTimeout(() => t.remove(), 250); }, ms);
+  };
+  if (kind !== "loading") leave(kind === "error" ? 7000 : 4000);
+  return {
+    update(newText, newKind = "success") {
+      t.textContent = newText;
+      t.className = `toast ${newKind}`;
+      leave(newKind === "error" ? 7000 : 4000);
+    },
+  };
 }
 async function api(path, options = {}) {
   const res = await fetch(path, options);
@@ -33,12 +62,26 @@ async function api(path, options = {}) {
 }
 function savePrefs() { localStorage.setItem("blush-prefs", JSON.stringify(prefs)); }
 function saveChat() { sessionStorage.setItem("blush-chat", JSON.stringify(state.messages)); }
+function saveTicks() { sessionStorage.setItem("blush-unticked", JSON.stringify([...state.unticked])); }
 function setBusy(busy) {
   state.busy = busy;
-  $("ask-btn").disabled = busy;
   $("question").disabled = busy;
+  validateAsk();
   if (!busy) $("question").focus();
 }
+
+// Inline guidance under the chat bar: what's missing before you can ask.
+function validateAsk() {
+  const q = $("question").value.trim();
+  const total = library.files.length, ticked = tickedFiles().length;
+  let warn = "";
+  if (!total && !state.uploading.length) warn = "Add a file first: drop it anywhere, or use the paperclip.";
+  else if (total && !ticked) warn = "No files are ticked. Tick at least one in the library to ask.";
+  $("ask-btn").disabled = state.busy || !q || !!warn;
+  $("footnote").classList.toggle("warn", !!warn);
+  $("footnote-text").textContent = warn || "Blush can make mistakes. Check the highlighted source.";
+}
+$("question").addEventListener("input", validateAsk);
 
 // ---------- theme and settings ----------
 function applyTheme(name) {
@@ -49,12 +92,13 @@ function applyTheme(name) {
   savePrefs();
 }
 $("theme").onchange = (e) => applyTheme(e.target.value);
-$("settings-btn").onclick = () => {
+function openSettings() {
   $("top-k").value = prefs.top_k;
   $("min-score").value = prefs.min_score;
   $("debug").checked = prefs.debug;
   $("settings").showModal();
-};
+}
+$("settings-btn").onclick = openSettings;
 $("settings").addEventListener("close", () => {
   prefs.top_k = Math.min(10, Math.max(1, parseInt($("top-k").value) || 3));
   prefs.min_score = Math.min(1, Math.max(0, parseFloat($("min-score").value) || 0.58));
@@ -73,49 +117,63 @@ function renderLibrary(info) {
   for (const f of info.files) {
     const li = el("li");
     li.title = `${f.chunks} chunks`;
+    li.classList.toggle("off", state.unticked.has(f.name));
     const box = el("input");
     box.type = "checkbox";
     box.checked = !state.unticked.has(f.name);
+    box.setAttribute("aria-label", `Search ${f.name}`);
     box.onchange = () => {
       box.checked ? state.unticked.delete(f.name) : state.unticked.add(f.name);
-      sessionStorage.setItem("blush-unticked", JSON.stringify([...state.unticked]));
+      li.classList.toggle("off", !box.checked);
+      saveTicks();
       updateCounts();
     };
     const ext = f.name.split(".").pop().toUpperCase();
     const remove = el("button", "ghost remove", "✕");
     remove.title = "Remove this file";
+    remove.setAttribute("aria-label", `Remove ${f.name}`);
     remove.onclick = () => removeFile(f.name);
     const label = el("span", "name", f.name);
     label.title = f.name;
     li.append(box, el("span", "tag", ext), label, remove);
     list.append(li);
   }
-  $("empty-library").hidden = info.files.length > 0;
+  for (const name of state.uploading) {              // files being indexed: a spinner row each
+    const li = el("li", "pending");
+    li.append(el("span", "spinner"), el("span", "name", `${name}`), el("span", "hint", "indexing"));
+    list.append(li);
+  }
+  $("empty-library").hidden = info.files.length > 0 || state.uploading.length > 0;
   $("select-all-row").hidden = info.files.length === 0;
   updateCounts();
   $("usage").textContent = info.files.length ? `${info.used_mb < 0.1 ? "<0.1" : info.used_mb} / ${info.max_mb} MB` : "";
-  $("privacy").textContent =
-    `Private to you, deleted after ${info.session_hours} hours idle. Your question and the matching ` +
-    `passages go to Google Gemini, which may use them, so don't upload confidential files.`;
+  if (info.session_hours !== undefined) {
+    $("privacy").textContent =
+      `Private to you, deleted after ${info.session_hours} hours idle. Your question and the matching ` +
+      `passages go to Google Gemini, which may use them, so don't upload confidential files.`;
+  }
+  if (!state.messages.length) renderChat();           // the welcome steps follow the library
 }
 
 // The source count in the chat bar and header, the "Select all" box, and the header title.
 function updateCounts() {
   const total = library.files.length, ticked = tickedFiles().length;
-  $("source-count").textContent = total ? `${ticked} source${ticked === 1 ? "" : "s"}` : "";
+  $("source-count").textContent = total ? plural(ticked, "source") : "";
   const today = new Date().toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
-  $("chat-meta").textContent = total ? `${ticked} of ${total} source${total === 1 ? "" : "s"} ticked · ${today}` : `No sources yet · ${today}`;
+  $("chat-meta").textContent = total ? `${ticked} of ${plural(total, "source")} ticked · ${today}` : `No sources yet · ${today}`;
   const all = $("select-all");
   all.checked = total > 0 && ticked === total;
   all.indeterminate = ticked > 0 && ticked < total;
   const first = state.messages.find((m) => m.role === "user");
   $("chat-title").textContent = first ? first.text : "New chat";
+  validateAsk();
 }
-$("select-all").onchange = (e) => {
-  state.unticked = e.target.checked ? new Set() : new Set(library.files.map((f) => f.name));
-  sessionStorage.setItem("blush-unticked", JSON.stringify([...state.unticked]));
+function tickAll(on) {
+  state.unticked = on ? new Set() : new Set(library.files.map((f) => f.name));
+  saveTicks();
   renderLibrary(library);
-};
+}
+$("select-all").onchange = (e) => tickAll(e.target.checked);
 
 function tickedFiles() {
   return library.files.map((f) => f.name).filter((n) => !state.unticked.has(n));
@@ -127,30 +185,50 @@ async function uploadFiles(fileList) {
   const form = new FormData();
   files.forEach((f) => form.append("files", f));
   setBusy(true);
-  toast(`Reading and indexing ${files.length} file(s)…`);
+  state.uploading = files.map((f) => f.name);
+  renderLibrary(library);
+  const add = $("file-input").closest(".btn");
+  add.classList.add("busy");
+  const t = toast(`Reading and indexing ${plural(files.length, "file")}…`, "loading");
   try {
     const info = await api("/api/upload", { method: "POST", body: form });
+    state.uploading = [];
     renderLibrary(info);
-    toast(info.skipped.length ? `Skipped: ${info.skipped.join(", ")}` : "Files added.");
+    if (info.skipped.length) t.update(`Skipped: ${info.skipped.join(", ")}`, "error");
+    else t.update(`${plural(files.length, "file")} added. Ask away.`, "success");
   } catch (e) {
-    toast(`Upload failed: ${e.message}`);
+    state.uploading = [];
+    renderLibrary(library);
+    t.update(`Upload failed: ${e.message}`, "error");
   } finally {
+    add.classList.remove("busy");
     setBusy(false);
   }
 }
 
 async function removeFile(name) {
   if (!confirm(`Remove ${name} from Blush?`)) return;
-  renderLibrary(await api(`/api/library/${encodeURIComponent(name)}`, { method: "DELETE" }));
+  try {
+    renderLibrary(await api(`/api/library/${encodeURIComponent(name)}`, { method: "DELETE" }));
+    toast(`Removed ${name}.`, "success");
+  } catch (e) {
+    toast(`Couldn't remove it: ${e.message}`, "error");
+  }
+}
+
+async function resetFiles() {
+  if (!confirm("Delete all your files from Blush now? This can't be undone.")) return;
+  try {
+    renderLibrary(await api("/api/reset", { method: "POST" }));
+    clearSource();
+    toast("Your files were deleted.", "success");
+  } catch (e) {
+    toast(`Couldn't delete them: ${e.message}`, "error");
+  }
 }
 
 $("file-input").onchange = (e) => { uploadFiles(e.target.files); e.target.value = ""; };
-$("reset-btn").onclick = async () => {
-  if (!confirm("Delete all your files from Blush now? This can't be undone.")) return;
-  renderLibrary(await api("/api/reset", { method: "POST" }));
-  $("source").replaceChildren();
-  toast("Your files were deleted.");
-};
+$("reset-btn").onclick = resetFiles;
 
 // Drag and drop anywhere on the page
 const dz = $("dropzone");
@@ -216,22 +294,30 @@ function glyphBlossom(cols = 46, rows = 23) {
   }
   return pre;
 }
+const BLOSSOM = glyphBlossom();
 
 function welcome() {
   const w = el("div", "welcome");
-  const text = el("div");
   const h = el("h1", null, "Ask your ");
   h.append(el("em", null, "handouts"), ".");
-  text.append(h, el("p", null, "Add notes, slides or sheets, then ask. Blush answers only from your ticked files and shows the exact passage it used."));
+  const hasFiles = library.files.length > 0;
+  // Three first-time steps. The current one is highlighted, finished ones turn green.
+  const steps = el("ol", "steps");
+  [["Add files", hasFiles], ["Ask a question", false], ["Click a number to see the source", false]].forEach(([text, done], i) => {
+    const li = el("li", done ? "done" : (i === (hasFiles ? 1 : 0) ? "now" : ""));
+    li.append(el("b", null, done ? "✓" : String(i + 1)), text);
+    steps.append(li);
+  });
   const chips = el("div", "chips");
   for (const q of SUGGESTIONS) {
     const c = el("button", "chip", q);
     c.type = "button";
-    c.onclick = () => { $("question").value = q; $("question").focus(); };
+    c.onclick = () => { $("question").value = q; validateAsk(); $("question").focus(); };
     chips.append(c);
   }
-  text.append(chips);
-  w.append(glyphBlossom(), text);
+  w.append(BLOSSOM, h,
+           el("p", null, "Blush answers only from your ticked files and shows the exact passage it used."),
+           steps, chips);
   return w;
 }
 
@@ -250,53 +336,71 @@ function renderChat(thinking = false) {
   chat.replaceChildren();
   if (!state.messages.length && !thinking) chat.append(welcome());
   state.messages.forEach((m, i) => {
-    if (m.role === "user") { chat.append(bubble("user", m.text)[0]); return; }
-    const [row, box] = bubble("blush", el("span", "who", "Blush"), textWithCitations(m.text, i));
-    if (m.kind === "error") box.classList.add("error");
-    if (m.kind === "idk" && m.hits.length) {
-      box.append(el("div", "meta", `Best match scored ${m.hits[0].score.toFixed(2)}, below the cutoff of ${m.cutoff}`));
-    } else if (m.hits.length) {
-      const list = el("div", "sources");
-      m.hits.forEach((h, j) => {
-        const c = el("button", "source-chip");
-        c.type = "button";
-        c.title = `${h.source}, ${h.location}`;
-        c.append(el("b", null, `${j + 1}`), el("span", null, `${h.source} · ${h.location}`));
-        c.onclick = () => openSource(i, j + 1);
-        list.append(c);
-      });
-      box.append(list);
+    let row;
+    if (m.role === "user") {
+      [row] = bubble("user", m.text);
+    } else {
+      let box;
+      [row, box] = bubble("blush", el("span", "who", "Blush"), textWithCitations(m.text, i));
+      if (m.kind === "error") {
+        box.classList.add("error");
+        if (m.retry && i === state.messages.length - 1) {
+          const again = el("button", "btn soft pill retry", "Try again");
+          again.type = "button";
+          again.onclick = () => { state.messages.pop(); ask(m.retry, true); };
+          box.append(el("div"), again);
+        }
+      }
+      if (m.kind === "idk" && m.hits.length) {
+        box.append(el("div", "meta", `Best match scored ${m.hits[0].score.toFixed(2)}, below the cutoff of ${m.cutoff}. ` +
+                                     "Try other words, or tick more files."));
+      } else if (m.hits.length) {
+        const list = el("div", "sources");
+        m.hits.forEach((h, j) => {
+          const c = el("button", "source-chip");
+          c.type = "button";
+          c.title = `${h.source}, ${h.location}`;
+          c.dataset.cite = `${i}:${j + 1}`;
+          c.append(el("b", null, `${j + 1}`), el("span", null, `${h.source} · ${h.location}`));
+          c.onclick = () => openSource(i, j + 1);
+          list.append(c);
+        });
+        box.append(list);
+      }
+      if (prefs.debug && m.hits.length) {
+        const dbg = el("div", "debug");
+        dbg.append(el("strong", null, `Debug: top ${m.hits.length} chunks, cutoff ${m.cutoff}`));
+        m.hits.forEach((h, j) => {
+          const r = el("div", h.score < m.cutoff ? "low" : "");
+          r.textContent = `${j + 1}. ${h.score.toFixed(3)}  ${h.source}, ${h.location}: ` +
+                          h.text.replace(/\s+/g, " ").slice(0, 160) + "…";
+          dbg.append(r);
+        });
+        box.append(dbg);
+      }
     }
-    if (prefs.debug && m.hits.length) {
-      const dbg = el("div", "debug");
-      dbg.append(el("strong", null, `Debug: top ${m.hits.length} chunks, cutoff ${m.cutoff}`));
-      m.hits.forEach((h, j) => {
-        const r = el("div", h.score < m.cutoff ? "low" : "");
-        r.textContent = `${j + 1}. ${h.score.toFixed(3)}  ${h.source}, ${h.location}: ` +
-                        h.text.replace(/\s+/g, " ").slice(0, 160) + "…";
-        dbg.append(r);
-      });
-      box.append(dbg);
-    }
+    if (i >= state.rendered) row.classList.add("enter");
     chat.append(row);
   });
+  state.rendered = state.messages.length;
   if (thinking) {
     const dots = el("span", "thinking");
     dots.setAttribute("aria-label", "Blush is thinking");
-    dots.append(el("i"), el("i"), el("i"));
-    chat.append(bubble("blush", el("span", "who", "Blush"), dots)[0]);
+    dots.append(el("i"), el("i"), el("i"), el("span", null, "Searching your files…"));
+    const [row] = bubble("blush", el("span", "who", "Blush"), dots);
+    row.classList.add("enter");
+    chat.append(row);
   }
-  chat.scrollTop = chat.scrollHeight;
+  markActiveCitation();
+  chat.scrollTop = state.messages.length || thinking ? chat.scrollHeight : 0;
 }
 
-$("ask-form").onsubmit = async (e) => {
-  e.preventDefault();
-  const question = $("question").value.trim();
+// Ask a question. retry = true re-asks the last question without adding it again.
+async function ask(question, retry = false) {
   if (!question || state.busy) return;
   const sources = tickedFiles();
-  if (!sources.length) { toast(library.files.length ? "Tick at least one file first." : "Add some files first."); return; }
-  $("question").value = "";
-  state.messages.push({ role: "user", text: question });
+  if (!sources.length) { validateAsk(); $("footnote").animate?.([{ opacity: .3 }, { opacity: 1 }], 400); return; }
+  if (!retry) state.messages.push({ role: "user", text: question });
   saveChat();
   renderChat(true);
   setBusy(true);
@@ -311,33 +415,64 @@ $("ask-form").onsubmit = async (e) => {
     saveChat();
     renderChat();
   } catch (err) {
-    state.messages.push({ role: "blush", kind: "error", text: `Something went wrong: ${err.message}`, hits: [] });
+    state.messages.push({ role: "blush", kind: "error", text: `Something went wrong: ${err.message}`, hits: [], retry: question });
     renderChat();
   } finally {
     setBusy(false);
   }
+}
+$("ask-form").onsubmit = (e) => {
+  e.preventDefault();
+  const question = $("question").value.trim();
+  if (!question || state.busy) return;
+  if (!tickedFiles().length) { validateAsk(); return; }
+  $("question").value = "";
+  ask(question);
 };
 
-$("new-chat").onclick = () => {
+function newChat() {
   state.messages = [];
+  state.rendered = 0;
   saveChat();
   renderChat();
-  $("source").replaceChildren();
-  $("source-where").textContent = "Click a citation in an answer to see where it came from.";
+  clearSource();
   closeDrawers();
-};
+  $("question").focus();
+}
+$("new-chat").onclick = newChat;
 
 function showLimits(l) {
   if (l) $("limits").textContent = `${l.left_today} of ${l.per_day} questions left today`;
 }
 
 // ---------- source pane ----------
+let activeCitation = null;               // "message:chunk" of the source on show
+function clearSource() {
+  activeCitation = null;
+  $("source-where").textContent = "";
+  const empty = el("div", "source-empty");
+  const pill = el("span", "cite-pill", "1");
+  const p = el("p", null, "Click a number like ");
+  p.append(pill, " in an answer to see the exact passage Blush used, highlighted in its document.");
+  empty.append(el("strong", null, "No source open"), p);
+  $("source").replaceChildren(empty);
+  markActiveCitation();
+}
+function markActiveCitation() {
+  document.querySelectorAll(".source-chip").forEach((c) => c.classList.toggle("active", c.dataset.cite === activeCitation));
+}
+
 async function openSource(msgIndex, chunkNumber) {
   const hit = state.messages[msgIndex]?.hits?.[chunkNumber - 1];
   if (!hit) return;
+  activeCitation = `${msgIndex}:${chunkNumber}`;
+  markActiveCitation();
   $("source-where").textContent = `${hit.source} · ${hit.location}`;
   openDrawer("source-panel");
   const pane = $("source");
+  const skeleton = el("div", "skeleton");
+  for (let i = 0; i < 9; i++) skeleton.append(el("i"));
+  pane.replaceChildren(skeleton);
   try {
     const { sections } = await api(`/api/source?file=${encodeURIComponent(hit.source)}`);
     pane.replaceChildren();
@@ -355,9 +490,11 @@ async function openSource(msgIndex, chunkNumber) {
       }
       pane.append("\n");
     }
-    if (mark) mark.scrollIntoView({ block: "center", behavior: "smooth" });
+    if (mark) mark.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
   } catch (e) {
-    pane.textContent = e.message;
+    const err = el("div", "source-empty");
+    err.append(el("strong", null, "Couldn't open the source"), e.message);
+    pane.replaceChildren(err);
   }
 }
 
@@ -381,8 +518,17 @@ function showSide(side, open) {
   prefs[`${side}_open`] = open;
   savePrefs();
 }
+function toggleSide(side) {
+  const id = side === "left" ? "sidebar" : "source-panel";
+  if (narrow(side === "left" ? 860 : 1099)) {
+    $(id).classList.contains("open") ? closeDrawers() : openDrawer(id);
+  } else {
+    showSide(side, document.body.classList.contains(`${side}-collapsed`));
+  }
+}
 function openDrawer(id) {
   if (id === "source-panel" && !narrow(1099)) { showSide("right", true); return; }
+  if (id === "sidebar" && !narrow(860)) { showSide("left", true); return; }
   $(id).classList.add("open");
   $("scrim").hidden = false;
 }
@@ -397,12 +543,116 @@ $("left-rail").onclick = () => showSide("left", true);
 $("right-rail").onclick = () => showSide("right", true);
 $("scrim").onclick = closeDrawers;
 $("menu-btn").onclick = () => openDrawer("sidebar");
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawers(); });
 document.body.classList.toggle("left-collapsed", !prefs.left_open);
 document.body.classList.toggle("right-collapsed", !prefs.right_open);
 
+// ---------- command palette and keyboard shortcuts ----------
+// Ctrl/Cmd+K opens a searchable list of everything Blush can do. Typing filters it;
+// arrows move, Enter runs. If nothing matches, Enter asks Blush the typed text instead.
+const P = { // icon paths
+  ask: "M21 12a8 8 0 0 1-11.6 7.1L4 21l1.9-5.4A8 8 0 1 1 21 12z", add: "M5 12h14M12 5v14",
+  chat: "M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7", check: "m5 12 5 5 9-10",
+  side: "M3 5h18v14H3zM9 5v14", theme: "M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9z", gear: "M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4",
+  bug: "M8 8h8v9a4 4 0 0 1-8 0zM12 8V5M4 13h4M16 13h4", down: "M12 4v12M7 11l5 5 5-5M5 20h14", trash: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13",
+};
+function commands() {
+  const mod = IS_MAC ? "⌘" : "Ctrl";
+  const list = [
+    { group: "Chat", label: "Ask a question", icon: P.ask, keys: "/", run: () => $("question").focus() },
+    { group: "Chat", label: "New chat", icon: P.chat, run: newChat },
+    { group: "Library", label: "Add files…", icon: P.add, run: () => $("file-input").click() },
+    { group: "Library", label: "Tick all files", icon: P.check, run: () => tickAll(true), when: () => library.files.length },
+    { group: "Library", label: "Untick all files", icon: P.check, run: () => tickAll(false), when: () => library.files.length },
+    { group: "View", label: "Show or hide the library", icon: P.side, keys: "[", run: () => toggleSide("left") },
+    { group: "View", label: "Show or hide the source", icon: P.side, keys: "]", run: () => toggleSide("right") },
+    { group: "View", label: `Switch to ${prefs.theme === "dark" ? "Paper (light)" : "Midnight (dark)"} theme`, icon: P.theme,
+      run: () => applyTheme(prefs.theme === "dark" ? "light" : "dark") },
+    { group: "View", label: `${prefs.debug ? "Hide" : "Show"} the debug view (chunks and scores)`, icon: P.bug,
+      run: () => { prefs.debug = !prefs.debug; savePrefs(); renderChat(); } },
+    { group: "Blush", label: "Settings", icon: P.gear, run: openSettings },
+    { group: "Blush", label: "Get the desktop app", icon: P.down, run: showDesktop },
+    { group: "Blush", label: "Delete all my files", icon: P.trash, run: resetFiles, when: () => library.files.length },
+  ];
+  $("cmd-kbd").textContent = `${mod} K`;
+  return list.filter((c) => !c.when || c.when());
+}
+const palette = { items: [], index: 0 };
+function renderPalette() {
+  const words = $("palette-input").value.toLowerCase().split(/\s+/).filter(Boolean);
+  palette.items = commands().filter((c) => words.every((w) => `${c.group} ${c.label}`.toLowerCase().includes(w)));
+  palette.index = Math.min(palette.index, Math.max(0, palette.items.length - 1));
+  const ul = $("palette-list");
+  ul.replaceChildren();
+  let group = null;
+  palette.items.forEach((c, i) => {
+    if (c.group !== group) {
+      group = c.group;
+      const s = el("li", "section", group);
+      s.setAttribute("role", "presentation");
+      ul.append(s);
+    }
+    const li = el("li");
+    li.id = `cmd-${i}`;
+    li.setAttribute("role", "option");
+    li.setAttribute("aria-selected", String(i === palette.index));
+    li.append(icon(c.icon), el("span", "grow", c.label));
+    if (c.keys) li.append(el("span", "kbd", c.keys));
+    li.onmousemove = () => { if (palette.index !== i) { palette.index = i; renderPalette(); } };
+    li.onclick = () => runCommand(i);
+    ul.append(li);
+  });
+  $("palette-input").setAttribute("aria-activedescendant", palette.items.length ? `cmd-${palette.index}` : "");
+  $("palette-empty").hidden = palette.items.length > 0;
+  $(`cmd-${palette.index}`)?.scrollIntoView({ block: "nearest" });
+}
+function openPalette() {
+  if ($("palette").open) { $("palette").close(); return; }
+  document.querySelectorAll("dialog[open]").forEach((d) => d.close());
+  $("palette-input").value = "";
+  palette.index = 0;
+  renderPalette();
+  $("palette").showModal();
+  $("palette-input").focus();
+}
+function runCommand(i) {
+  const c = palette.items[i];
+  $("palette").close();
+  if (c) c.run();
+}
+$("palette-input").addEventListener("input", () => { palette.index = 0; renderPalette(); });
+$("palette-input").addEventListener("keydown", (e) => {
+  const n = palette.items.length;
+  if (e.key === "ArrowDown" && n) { e.preventDefault(); palette.index = (palette.index + 1) % n; renderPalette(); }
+  else if (e.key === "ArrowUp" && n) { e.preventDefault(); palette.index = (palette.index - 1 + n) % n; renderPalette(); }
+  else if (e.key === "Enter") {
+    e.preventDefault();
+    if (n) runCommand(palette.index);
+    else {                                   // nothing matched: treat the text as a question
+      const q = $("palette-input").value.trim();
+      $("palette").close();
+      $("question").value = q;
+      validateAsk();
+      $("question").focus();
+    }
+  }
+});
+$("palette").addEventListener("click", (e) => { if (e.target === $("palette")) $("palette").close(); });  // click outside
+$("cmd-btn").onclick = openPalette;
+
+document.addEventListener("keydown", (e) => {
+  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName) || document.querySelector("dialog[open]");
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); openPalette(); return; }
+  if (e.key === "Escape") { closeDrawers(); return; }
+  if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === "/") { e.preventDefault(); $("question").focus(); }
+  else if (e.key === "[") toggleSide("left");
+  else if (e.key === "]") toggleSide("right");
+});
+
 // ---------- start ----------
 applyTheme(prefs.theme);
+clearSource();
+commands();
 renderChat();
-api("/api/library").then(renderLibrary).catch((e) => toast(e.message));
+api("/api/library").then(renderLibrary).catch((e) => toast(e.message, "error"));
 api("/api/limits").then(showLimits).catch(() => {});

@@ -16,6 +16,7 @@
         <span class="subtitle">Brain Library for Understanding Stored Handouts</span>
       </div>
       <div class="topbar-actions">
+        <button id="cmd-btn" class="btn cmd-btn" title="Search commands" aria-label="Search commands" aria-keyshortcuts="Control+K"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg> <span class="label">Commands</span> <span class="kbd" id="cmd-kbd">Ctrl K</span></button>
         <button id="desktop-btn" class="btn"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></svg> <span class="label">Desktop app</span></button>
         <button id="settings-btn" class="btn icon" title="Settings" aria-label="Settings"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 4h-7M10 4H3M21 12h-9M8 12H3M21 20h-5M12 20H3M14 2v4M8 10v4M16 18v4"/></svg></button>
       </div>
@@ -41,10 +42,12 @@
         <label class="select-all" id="select-all-row" hidden><input id="select-all" type="checkbox"> Select all</label>
         <div id="dropzone" class="dropzone">
           <ul id="files"></ul>
-          <div id="empty-library" class="empty">
-            <strong>Drop files here</strong>
+          <label id="empty-library" class="empty" for="file-input">
+            <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>
+            <strong>Start here: add your files</strong>
+            <span>Drop them anywhere, or click to browse</span>
             <span>PDF · Word · PowerPoint · Excel · CSV · Text · Markdown</span>
-          </div>
+          </label>
         </div>
         <div class="sidebar-foot">
           <button id="reset-btn" class="linkish" title="Delete all your files from Blush now">Delete my files</button>
@@ -62,11 +65,11 @@
         <div class="dock">
           <form id="ask-form" class="composer">
             <label for="file-input" class="attach" title="Add files"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m21.4 11.1-9.2 9.2a6 6 0 0 1-8.5-8.5l8.6-8.6A4 4 0 1 1 18 8.8l-8.6 8.6a2 2 0 0 1-2.8-2.8l8.5-8.5"/></svg></label>
-            <input id="question" type="text" maxlength="1000" placeholder="Ask about your documents" autocomplete="off">
+            <input id="question" type="text" maxlength="1000" placeholder="Ask about your documents" autocomplete="off" aria-describedby="footnote" aria-keyshortcuts="/">
             <span id="source-count" class="source-count"></span>
-            <button class="send" id="ask-btn" aria-label="Ask"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 7-7 7 7M12 19V5"/></svg></button>
+            <button class="send" id="ask-btn" aria-label="Ask" title="Ask (Enter)" disabled><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 7-7 7 7M12 19V5"/></svg></button>
           </form>
-          <p class="footnote">Answers come only from your ticked files, with the passage shown <span id="limits"></span></p>
+          <p class="footnote" id="footnote" aria-live="polite"><span id="footnote-text">Blush can make mistakes. Check the highlighted source.</span><span id="limits"></span></p>
         </div>
       </main>
 
@@ -76,8 +79,8 @@
           <h2>Source</h2>
           <button id="close-source" class="btn icon small" title="Hide the source" aria-label="Hide the source"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg></button>
         </div>
-        <p id="source-where" class="hint">Click a citation in an answer to see where it came from.</p>
-        <div id="source" class="source"></div>
+        <p id="source-where" class="hint"></p>
+        <div id="source" class="source" tabindex="-1"></div>
       </aside>
 
       <button id="right-rail" class="rail" title="Show the source" aria-label="Show the source"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></button>
@@ -100,6 +103,7 @@
       <label>Minimum score (cutoff)
         <input id="min-score" type="number" min="0" max="1" step="0.01" value="0.58"></label>
       <label class="check"><input id="debug" type="checkbox"> Debug view: show retrieved chunks and scores</label>
+      <p class="field-error">Top k must be 1 to 10, and the cutoff 0 to 1. Out-of-range values are moved to the nearest allowed one.</p>
       <p class="hint">Chunking is parent-child: small chunks are searched, and the AI reads the 800-character passage around the best ones (measured best in Step 7).
         These settings are saved in this browser only.</p>
       <div class="row end"><button class="btn primary">Done</button></div>
@@ -128,7 +132,20 @@
     </form>
   </dialog>
 
-  <div id="toast" class="toast" hidden></div>
+  <!-- Command palette (Ctrl/Cmd + K) -->
+  <dialog id="palette" class="palette" aria-label="Commands">
+    <div class="palette-search">
+      <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <input id="palette-input" type="search" placeholder="Type a command…" autocomplete="off"
+             role="combobox" aria-expanded="true" aria-controls="palette-list" aria-autocomplete="list">
+      <span class="kbd">Esc</span>
+    </div>
+    <ul id="palette-list" class="palette-list" role="listbox"></ul>
+    <p id="palette-empty" class="palette-empty" hidden>No command matches. Press Enter to ask Blush instead.</p>
+    <div class="palette-foot"><span><span class="kbd">↑</span><span class="kbd">↓</span> move</span><span><span class="kbd">Enter</span> run</span><span><span class="kbd">/</span> jump to the chat bar</span><span><span class="kbd">[</span><span class="kbd">]</span> side cards</span></div>
+  </dialog>
+
+  <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
   <script src="/static/app.js"></script>
 </body>
 </html>

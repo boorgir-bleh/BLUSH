@@ -16,6 +16,7 @@ Blush is a retrieval-augmented generation (RAG) app, built step by step as a lea
 - Splits them into chunks, embeds them locally with Nomic Embed v1.5 and stores them in ChromaDB
 - For each question, finds the best-matching chunks in the files you tick, and has an LLM (Google Gemini by default, Claude as an option) answer from those chunks only
 - Cites every fact as `[1]`, `[2]`; click a citation to see the source document with the passage highlighted
+- A calm, dark-first interface on the website and the desktop app: a **Ctrl+K command palette**, keyboard shortcuts, visible focus rings, inline hints when something is missing, loading and success states, and no motion if your system asks for reduced motion
 - Says "I don't know" without calling the LLM when nothing scores above a similarity cutoff (0.58, chosen by evaluation), and the prompt makes the LLM say it too when the passages don't contain the answer
 
 ## How it works

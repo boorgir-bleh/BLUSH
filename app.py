@@ -1,12 +1,13 @@
 """
 Blush, the desktop app. One file, in five parts:
 
-    settings       what Blush remembers: settings.json, chats.json, and the API key in
+    settings       what Blush remembers: settings.json, chats.db (SQLite), and the API key in
                    Windows Credential Manager (never in a file). All in %LOCALAPPDATA%\\Blush.
     themes         "midnight" (dark navy) and "paper" (light), pink as the only accent
     setup wizard   the first-run steps: choose an AI, paste and test a key, pick a theme
     settings window  General (theme, AI, model, key) and Developer (chunking, search mode, top k, cutoff, debug)
-    main window    Library and Chats on the left, the chat in the middle, the cited source on the right
+    main window    Library and Chats on the left, the chat in the middle, the cited source on the right,
+                   plus the Ctrl+K command palette, keyboard shortcuts and toasts
 
 The pipeline itself (loaders, chunking, embeddings, ChromaDB, the LLM) is in core.py.
 Slow work (loading the model, indexing, asking the AI) runs in a background thread,
@@ -26,15 +27,17 @@ import uuid
 from contextlib import closing
 from pathlib import Path
 
-from PySide6.QtCore import QFileInfo, QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QTextCharFormat, QTextCursor
+from PySide6.QtCore import (QEasingCurve, QEvent, QFileInfo, QObject, QPropertyAnimation, QRunnable, Qt,
+                            QThreadPool, QTimer, Signal, Slot)
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QKeySequence, QShortcut, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QFileIconProvider, QFrame,
                                QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                                QMainWindow, QMenu, QMessageBox, QPushButton, QSplitter,
                                QStackedWidget, QTextBrowser, QVBoxLayout, QWidget)
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-                               QFormLayout, QRadioButton, QSpinBox, QTabWidget, QWizard, QWizardPage)
+                               QFormLayout, QGraphicsOpacityEffect, QRadioButton, QSpinBox, QTabWidget,
+                               QWizard, QWizardPage)
 import keyring
 import json
 
@@ -183,18 +186,20 @@ def set_key(provider: str, key: str) -> None:
 THEMES = {
     "dark": {
         "label": "Midnight",
-        "bg": "#0f131b", "panel": "#161b25", "panel_alt": "#1f2531", "border": "#262d3a",
-        "text": "#eaedf3", "muted": "#7f889a", "accent": "#ff6fa5", "accent_soft": "rgba(255, 111, 165, 34)",
-        "accent_text": "#ffffff", "user_bubble": "#232a38", "bot_bubble": "#161b25", "highlight": "#5c2a44",
+        "bg": "#0c0b10", "panel": "#15131a", "panel_alt": "#1e1b24", "border": "#28242f",
+        "text": "#f2edf1", "muted": "#867e8b", "accent": "#ff7aa8", "accent_soft": "rgba(255, 122, 168, 34)",
+        "accent_text": "#1a0c12", "user_bubble": "#25212b", "bot_bubble": "#15131a", "highlight": "#5c2a44",
+        "success": "#7fd6a8", "danger": "#ff8f8f", "warning": "#f5c77e",
         # the glass chat bar: a see-through fill that is lighter at the top, and a bright edge
         "glass_top": "rgba(255, 255, 255, 20)", "glass_bottom": "rgba(255, 255, 255, 6)",
         "glass_edge": "rgba(255, 255, 255, 34)",
     },
     "light": {
         "label": "Paper",
-        "bg": "#f5f5f7", "panel": "#ffffff", "panel_alt": "#ececf0", "border": "#e3e3e8",
-        "text": "#1d1d1f", "muted": "#7a7f88", "accent": "#e0457f", "accent_soft": "rgba(224, 69, 127, 26)",
-        "accent_text": "#ffffff", "user_bubble": "#e8e8ed", "bot_bubble": "#ffffff", "highlight": "#f8d2e0",
+        "bg": "#f6f3f4", "panel": "#ffffff", "panel_alt": "#f2edf0", "border": "#e8e1e5",
+        "text": "#1f1a1d", "muted": "#8e858a", "accent": "#d63f76", "accent_soft": "rgba(214, 63, 118, 26)",
+        "accent_text": "#ffffff", "user_bubble": "#efe8ec", "bot_bubble": "#ffffff", "highlight": "#f8d2e0",
+        "success": "#23875a", "danger": "#c93b3b", "warning": "#9a6a12",
         "glass_top": "rgba(245, 245, 250, 235)", "glass_bottom": "rgba(236, 236, 242, 190)",
         "glass_edge": "rgba(0, 0, 0, 22)",
     },
@@ -276,6 +281,17 @@ def stylesheet(c: dict) -> str:
         background: {c['accent']}; border: 1.5px solid {c['accent']}; image: url("{icon_path('check.svg')}"); }}
     QSplitter::handle {{ background: transparent; }}
     QStatusBar {{ color: {c['muted']}; font-size: 8.5pt; }}
+    QPushButton:focus, QCheckBox:focus {{ border: 1px solid {c['accent']}; }}
+    QPushButton#cmd {{ background: transparent; border: 1px solid {c['border']}; color: {c['muted']}; }}
+    QPushButton#cmd:hover {{ background: {c['panel_alt']}; color: {c['text']}; }}
+    QLabel#warn {{ color: {c['warning']}; font-size: 9pt; }}
+    QLabel#toast {{ background: {c['panel_alt']}; border: 1px solid {c['border']}; border-radius: 14px;
+        padding: 7px 16px; font-size: 9.5pt; }}
+    QFrame#paletteCard {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: 16px; }}
+    QFrame#paletteCard QLineEdit {{ background: transparent; border: none; border-bottom: 1px solid {c['border']};
+        border-radius: 0; padding: 12px 14px; font-size: 11pt; }}
+    QFrame#paletteCard QListWidget::item {{ padding: 9px 10px; }}
+    QFrame#paletteCard QListWidget::item:selected {{ background: {c['accent_soft']}; color: {c['text']}; }}
     QScrollBar:vertical {{ background: transparent; width: 10px; }}
     QScrollBar::handle:vertical {{ background: {c['border']}; border-radius: 5px; min-height: 30px; }}
     QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
@@ -669,6 +685,124 @@ def text_label(text, name=None):
     return lab
 
 
+def animations_on() -> bool:
+    """False if Windows' "Animation effects" setting is off (the desktop version of the
+    browser's prefers-reduced-motion). Other systems: on."""
+    if sys.platform != "win32":
+        return True
+    import ctypes
+    enabled = ctypes.c_int(1)                                           # a Windows BOOL is 4 bytes
+    ctypes.windll.user32.SystemParametersInfoW(0x1042, 0, ctypes.byref(enabled), 0)   # SPI_GETCLIENTAREAANIMATION
+    return bool(enabled.value)
+
+
+def tabular(widget):
+    """Digits of equal width, so counts like "3 of 12" don't jiggle as they change."""
+    f = widget.font()
+    f.setFeature(QFont.Tag.fromString("tnum"), 1)
+    widget.setFont(f)
+    return widget
+
+
+class Toast(QLabel):
+    """A short message that floats above the chat bar, then fades away.
+    kind: info | success | error (the coloured dot in front)."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setObjectName("toast")
+        self.setTextFormat(Qt.RichText)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.effect = QGraphicsOpacityEffect(self)
+        self.setGraphicsEffect(self.effect)
+        self.fade = QPropertyAnimation(self.effect, b"opacity", self)
+        self.fade.setEasingCurve(QEasingCurve.OutCubic)
+        self.fade.finished.connect(lambda: self.effect.opacity() < 0.01 and self.hide())
+        self.timer = QTimer(self, singleShot=True, timeout=lambda: self.animate(0))
+        self.hide()
+
+    def show_message(self, text, kind, colors, anchor):
+        dot = {"success": colors["success"], "error": colors["danger"]}.get(kind, colors["accent"])
+        self.setText(f'<span style="color:{dot}">●</span>&nbsp;&nbsp;{html.escape(text)}')
+        self.adjustSize()
+        # centred just above the chat bar (anchor)
+        top_left = anchor.mapTo(self.parentWidget(), anchor.rect().topLeft())
+        self.move(top_left.x() + (anchor.width() - self.width()) // 2, top_left.y() - self.height() - 12)
+        self.show()
+        self.raise_()
+        self.animate(1)
+        self.timer.start(7000 if kind == "error" else 4000)
+
+    def animate(self, to):
+        self.fade.stop()
+        if not animations_on():
+            self.effect.setOpacity(to)
+            self.setVisible(bool(to))
+            return
+        self.fade.setDuration(200)
+        self.fade.setStartValue(self.effect.opacity() if self.isVisible() else 0.0)
+        self.fade.setEndValue(float(to))
+        self.fade.start()
+
+
+class CommandPalette(QDialog):
+    """Ctrl+K: a searchable list of everything Blush can do. Type to filter,
+    arrows to move, Enter to run, Esc to close."""
+
+    def __init__(self, commands, parent):
+        super().__init__(parent, Qt.FramelessWindowHint | Qt.Dialog)
+        self.setAttribute(Qt.WA_TranslucentBackground)   # the window is see-through; the card inside
+        self.commands = commands                          # draws the rounded box
+        self.setFixedWidth(560)
+        card = QFrame()
+        card.setObjectName("paletteCard")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(card)
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(1, 1, 1, 8)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Type a command…")
+        self.search.textChanged.connect(self.fill)
+        self.search.installEventFilter(self)
+        self.list = QListWidget()
+        self.list.setFocusPolicy(Qt.NoFocus)
+        self.list.itemClicked.connect(lambda _item: self.run())
+        self.list.setMinimumHeight(320)
+        lay.addWidget(self.search)
+        lay.addWidget(self.list)
+        lay.addWidget(text_label("  ↑ ↓ move    Enter run    Esc close", "hint"))
+        self.fill()
+
+    def fill(self):
+        words = self.search.text().lower().split()
+        self.list.clear()
+        for group, name, keys, fn in self.commands:
+            if all(w in f"{group} {name}".lower() for w in words):
+                item = QListWidgetItem(f"{name}" + (f"      {keys}" if keys else ""))
+                item.setData(Qt.UserRole, fn)
+                item.setToolTip(group)
+                self.list.addItem(item)
+        self.list.setCurrentRow(0)
+
+    def eventFilter(self, obj, event):
+        if obj is self.search and event.type() == QEvent.KeyPress:
+            step = {Qt.Key_Down: 1, Qt.Key_Up: -1}.get(event.key())
+            if step and self.list.count():
+                self.list.setCurrentRow((self.list.currentRow() + step) % self.list.count())
+                return True
+            if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+                self.run()
+                return True
+        return super().eventFilter(obj, event)
+
+    def run(self):
+        item = self.list.currentItem()
+        self.accept()
+        if item:
+            QTimer.singleShot(0, item.data(Qt.UserRole))   # after the palette has closed
+
+
 # ---------- the window ----------
 
 class BlushWindow(QMainWindow):
@@ -710,6 +844,15 @@ class BlushWindow(QMainWindow):
             cards.addWidget(w, stretch)
         outer.addLayout(cards, 1)
         self.setCentralWidget(root)
+        self.toast_label = Toast(root)
+        self.toast_after_index = None              # a message to show when indexing finishes
+        for keys, fn in [("Ctrl+K", self.open_palette), ("Ctrl+N", lambda: self.open_chat(None)),
+                         ("Ctrl+O", self.pick_files), ("Ctrl+,", self.open_settings),
+                         ("Ctrl+L", self.question.setFocus), ("Ctrl+[", lambda: self.toggle_side("left")),
+                         ("Ctrl+]", lambda: self.toggle_side("right"))]:
+            QShortcut(QKeySequence(keys), self, fn)
+        for button in root.findChildren(QPushButton):   # focus ring only when you use Tab, not on click
+            button.setFocusPolicy(Qt.TabFocus)
         self.show_side("left", self.settings["left_open"], save=False)
         self.show_side("right", self.settings["right_open"], save=False)
 
@@ -722,15 +865,22 @@ class BlushWindow(QMainWindow):
 
     def build_top_bar(self):
         bar = QHBoxLayout()
-        title = text_label('blush<span style="color:#ff6fa5">.</span>', "title")
+        self.brand = title = text_label("", "title")
         title.setWordWrap(False)
+        self.paint_brand()
         subtitle = text_label("Brain Library for Understanding Stored Handouts", "subtitle")
         subtitle.setWordWrap(False)
         bar.addWidget(title)
         bar.addSpacing(10)
         bar.addWidget(subtitle, 0, Qt.AlignBottom)
         bar.addStretch()
+        cmd_btn = QPushButton("Commands   Ctrl K")
+        cmd_btn.setObjectName("cmd")
+        cmd_btn.setToolTip("Everything Blush can do, searchable (Ctrl+K)")
+        cmd_btn.clicked.connect(self.open_palette)
+        bar.addWidget(cmd_btn)
         settings_btn = QPushButton("Settings")            # the theme is in here too
+        settings_btn.setToolTip("Settings (Ctrl+,)")
         settings_btn.clicked.connect(self.open_settings)
         bar.addWidget(settings_btn)
         return bar
@@ -768,7 +918,7 @@ class BlushWindow(QMainWindow):
         card, lay = panel()
         lay.setSpacing(10)
         head = self.card_head("Library", "‹", "Hide the library", lambda: self.show_side("left", False))
-        self.library_count = text_label("", "hint")
+        self.library_count = tabular(text_label("", "hint"))
         head.insertWidget(1, self.library_count)
         head.insertSpacing(1, 8)
         lay.addLayout(head)
@@ -830,7 +980,7 @@ class BlushWindow(QMainWindow):
         hero_lay.setContentsMargins(22, 18, 22, 18)
         hero_lay.setSpacing(4)
         self.chat_title = text_label("New chat", "heroTitle")
-        self.chat_meta = text_label("", "hint")
+        self.chat_meta = tabular(text_label("", "hint"))
         hero_lay.addWidget(self.chat_title)
         hero_lay.addWidget(self.chat_meta)
         lay.addWidget(hero)
@@ -849,7 +999,8 @@ class BlushWindow(QMainWindow):
         self.question.setObjectName("ask")
         self.question.setPlaceholderText("Ask about your documents")
         self.question.returnPressed.connect(self.ask)
-        self.sources_label = text_label("", "hint")
+        self.question.textChanged.connect(lambda _text: self.validate_ask())
+        self.sources_label = tabular(text_label("", "hint"))
         self.sources_label.setWordWrap(False)
         self.send_btn = QPushButton("↑")
         self.send_btn.setObjectName("send")
@@ -860,6 +1011,10 @@ class BlushWindow(QMainWindow):
         bar_lay.addWidget(self.sources_label)
         bar_lay.addWidget(self.send_btn)
         lay.addWidget(bar)
+        self.ask_bar = bar
+        self.ask_hint = text_label("", "hint")           # inline guidance under the chat bar
+        self.ask_hint.setAlignment(Qt.AlignCenter)
+        lay.addWidget(self.ask_hint)
         return card
 
     def build_source(self):
@@ -879,6 +1034,55 @@ class BlushWindow(QMainWindow):
         if save:
             save_settings(self.settings)
 
+    def toggle_side(self, side):
+        card = self.left_card if side == "left" else self.source_card
+        self.show_side(side, not card.isVisible())
+
+    def paint_brand(self):
+        self.brand.setText(f'blush<span style="color:{self.colors["accent"]}">.</span>')
+
+    def toast(self, text, kind="info"):
+        self.toast_label.show_message(text, kind, self.colors, self.ask_bar)
+
+    def validate_ask(self):
+        """Grey out Send until there's a question and a ticked file, and say what's missing."""
+        total, ticked = self.library.count(), len(self.checked_files())
+        warn = ("Add a file first: drop it anywhere, or use Add files (Ctrl+O)." if not total else
+                "No files are ticked. Tick at least one in the library to ask." if not ticked else "")
+        self.send_btn.setEnabled(not self.busy and bool(self.question.text().strip()) and not warn)
+        self.ask_hint.setObjectName("warn" if warn else "hint")
+        self.ask_hint.setText(warn or "Blush can make mistakes. Check the highlighted source.   ·   Ctrl+K for commands")
+        self.ask_hint.style().unpolish(self.ask_hint)    # re-read the style after the name change
+        self.ask_hint.style().polish(self.ask_hint)
+
+    def open_palette(self):
+        commands = [
+            ("Chat", "Ask a question", "Ctrl+L", self.question.setFocus),
+            ("Chat", "New chat", "Ctrl+N", lambda: self.open_chat(None)),
+            ("Library", "Add files…", "Ctrl+O", self.pick_files),
+            ("Library", "Tick all files", "", lambda: self.tick_all(Qt.Checked)),
+            ("Library", "Untick all files", "", lambda: self.tick_all(Qt.Unchecked)),
+            ("Library", "Remove the selected file", "", self.remove_selected),
+            ("View", "Show or hide the library", "Ctrl+[", lambda: self.toggle_side("left")),
+            ("View", "Show or hide the source", "Ctrl+]", lambda: self.toggle_side("right")),
+            ("View", f"Switch to {'Paper (light)' if self.settings['theme'] == 'dark' else 'Midnight (dark)'} theme", "",
+             lambda: self.set_theme("light" if self.settings["theme"] == "dark" else "dark")),
+            ("View", f"{'Hide' if self.settings['debug'] else 'Show'} the debug view (chunks and scores)", "",
+             self.toggle_debug),
+            ("Blush", "Settings", "Ctrl+,", self.open_settings),
+        ]
+        if self.chat_index is not None:
+            commands.insert(2, ("Chat", "Delete this chat", "", lambda: self.delete_chat(self.chat_index)))
+        palette_ = CommandPalette(commands, self)
+        geo = self.geometry()
+        palette_.move(geo.x() + (geo.width() - palette_.width()) // 2, geo.y() + int(geo.height() * 0.14))
+        palette_.exec()
+
+    def toggle_debug(self):
+        self.settings["debug"] = not self.settings["debug"]
+        save_settings(self.settings)
+        self.render_chat()
+
     def toggle_all(self):
         everything_ticked = all(self.library.item(i).checkState() == Qt.Checked for i in range(self.library.count()))
         self.tick_all(Qt.Unchecked if everything_ticked else Qt.Checked)
@@ -895,6 +1099,7 @@ class BlushWindow(QMainWindow):
         self.select_all.setCheckState(Qt.Checked if total and ticked == total
                                       else Qt.Unchecked if ticked == 0 else Qt.PartiallyChecked)
         self.select_all.blockSignals(False)
+        self.validate_ask()
 
     # ----- small helpers -----
 
@@ -909,7 +1114,7 @@ class BlushWindow(QMainWindow):
     def set_busy(self, busy, message=""):
         self.busy = busy
         self.question.setEnabled(not busy)
-        self.send_btn.setEnabled(not busy)
+        self.validate_ask()
         self.chat_list.setEnabled(not busy)     # don't switch chats while an answer is coming
         self.statusBar().showMessage(message)
         if not busy:
@@ -933,6 +1138,7 @@ class BlushWindow(QMainWindow):
         self.settings["theme"] = name
         save_settings(self.settings)
         self.colors = apply_theme(QApplication.instance(), name)
+        self.paint_brand()
         self.render_chat()
         if self.current_citation:
             self.open_citation(*self.current_citation)   # redraw the highlight in the new colour
@@ -989,6 +1195,11 @@ class BlushWindow(QMainWindow):
         self.update_counts()
         done = f"Embedded {counts['chunks_embedded']} new chunks. " if counts["chunks_embedded"] else ""
         self.set_busy(False, f"{done}{len(per_file)} file{'' if len(per_file) == 1 else 's'}, {self.collection.count()} chunks. Ready.")
+        if not self.current_messages():
+            self.render_chat()                     # the welcome steps follow the library
+        if self.toast_after_index:
+            self.toast(self.toast_after_index, "success")
+            self.toast_after_index = None
 
     # ----- adding and removing files -----
 
@@ -1006,7 +1217,7 @@ class BlushWindow(QMainWindow):
 
     def add_files(self, paths):
         if self.busy:
-            self.note("Blush is busy. Add the files again in a moment.")
+            self.toast("Blush is busy. Add the files again in a moment.", "error")
             return
         added, skipped = 0, []
         for p in paths:
@@ -1020,9 +1231,10 @@ class BlushWindow(QMainWindow):
             shutil.copy2(p, target)                 # Blush keeps its own copy
             added += 1
         if skipped:
-            self.note(f"Skipped (not a supported file type): {', '.join(skipped)}")
+            self.toast(f"Skipped (not a supported file type): {', '.join(skipped)}", "error")
         if added:
-            self.set_busy(True, f"Reading and indexing {added} file(s)…")
+            self.toast_after_index = f"{added} file{'' if added == 1 else 's'} added. Ask away."
+            self.set_busy(True, f"Reading and indexing {added} file{'' if added == 1 else 's'}…")
             self.run_job(self.reindex, done=self.after_index)
 
     def remove_selected(self):
@@ -1034,6 +1246,7 @@ class BlushWindow(QMainWindow):
                                 f"Remove {name} from Blush?\n\nYour original file is not touched.") != QMessageBox.Yes:
             return
         (LIBRARY / name).unlink(missing_ok=True)
+        self.toast_after_index = f"Removed {name}."
         self.set_busy(True, "Updating the library…")
         self.run_job(self.reindex, done=self.after_index)
 
@@ -1099,7 +1312,7 @@ class BlushWindow(QMainWindow):
             return
         sources = self.checked_files()
         if not sources:
-            self.note("Tick at least one file in the library first.")
+            self.validate_ask()
             return
         if self.chat_index is None:                 # first question starts a saved chat
             title = question if len(question) <= 40 else question[:38] + "…"
@@ -1156,7 +1369,10 @@ class BlushWindow(QMainWindow):
                          f'<span style="font-size:20pt; font-weight:700; color:{c["text"]}">Ask your </span>'
                          f'<span style="font-size:20pt; font-weight:700; color:{c["accent"]}">handouts</span>'
                          f'<span style="font-size:20pt; font-weight:700; color:{c["text"]}">.</span><br><br>'
-                         f'Blush answers only from the ticked files, and shows where each answer came from.</p>')
+                         f'Blush answers only from the ticked files, and shows where each answer came from.<br><br>'
+                         f'<span style="color:{c["success"] if self.library.count() else c["accent"]}">①</span> Add files'
+                         f'&nbsp;&nbsp;&nbsp;<span style="color:{c["accent"] if self.library.count() else c["muted"]}">②</span> Ask a question'
+                         f'&nbsp;&nbsp;&nbsp;<span style="color:{c["muted"]}">③</span> Click a number to see the source</p>')
         for n, m in enumerate(messages):
             if m["role"] == "user":
                 parts.append(self.bubble(html.escape(m["text"]), c["user_bubble"], right=True))
@@ -1165,7 +1381,7 @@ class BlushWindow(QMainWindow):
         if thinking:
             parts.append(self.bubble(f'<span style="color:{c["muted"]}">Blush is thinking…</span>', c["bot_bubble"]))
         for note in self.notes:
-            color = "#d0342c" if note["error"] else c["muted"]
+            color = c["danger"] if note["error"] else c["muted"]
             parts.append(f'<p style="color:{color}; font-size:9pt">{html.escape(note["text"])}</p>')
         self.chat.setHtml("".join(parts))
         bar = self.chat.verticalScrollBar()
