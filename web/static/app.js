@@ -199,7 +199,7 @@ function glyphBlossom(cols = 46, rows = 23) {
 function welcome() {
   const w = el("div", "welcome");
   const text = el("div");
-  const h = el("h1", null, "ask your ");
+  const h = el("h1", null, "Ask your ");
   h.append(el("em", null, "handouts"), ".");
   text.append(h, el("p", null, "Add notes, slides or sheets, then ask. Blush answers only from your ticked files and shows the exact passage it used."));
   const chips = el("div", "chips");
@@ -229,7 +229,7 @@ function renderChat(thinking = false) {
   if (!state.messages.length && !thinking) chat.append(welcome());
   state.messages.forEach((m, i) => {
     if (m.role === "user") { chat.append(bubble("user", m.text)[0]); return; }
-    const [row, box] = bubble("blush", el("span", "who", "blush"), textWithCitations(m.text, i));
+    const [row, box] = bubble("blush", el("span", "who", "Blush"), textWithCitations(m.text, i));
     if (m.kind === "error") box.classList.add("error");
     if (m.kind === "idk" && m.hits.length) {
       box.append(el("div", "meta", `Best match scored ${m.hits[0].score.toFixed(2)}, below the cutoff of ${m.cutoff}`));
@@ -262,7 +262,7 @@ function renderChat(thinking = false) {
     const dots = el("span", "thinking");
     dots.setAttribute("aria-label", "Blush is thinking");
     dots.append(el("i"), el("i"), el("i"));
-    chat.append(bubble("blush", el("span", "who", "blush"), dots)[0]);
+    chat.append(bubble("blush", el("span", "who", "Blush"), dots)[0]);
   }
   chat.scrollTop = chat.scrollHeight;
 }

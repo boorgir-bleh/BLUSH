@@ -25,7 +25,7 @@ import uuid
 from pathlib import Path
 
 from PySide6.QtCore import QFileInfo, QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
-from PySide6.QtGui import QColor, QTextCharFormat, QTextCursor
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QFileIconProvider, QFrame,
                                QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                                QMainWindow, QMenu, QMessageBox, QPushButton, QSplitter,
@@ -73,12 +73,10 @@ GEMINI_MODELS = [               # (model id, label) shown in Settings > General
     ("gemini-3.1-flash-lite", "3.1 Flash-Lite: fastest, smallest"),
 ]
 
-CHUNKING_STRATEGIES = [          # (id, label, available yet?)
-    ("fixed", "Fixed size with overlap", True),
-    ("recursive", "Recursive (paragraphs, then sentences)", False),
-    ("semantic", "Semantic (split where the meaning changes)", True),
-    ("structure", "By structure (headings, slides, pages)", False),
-    ("parent_child", "Parent-child (search small chunks, send the bigger passage)", True),
+CHUNKING_STRATEGIES = [          # (id, label) shown in Settings > Developer
+    ("parent_child", "Parent-child (search small chunks, send the bigger passage)"),
+    ("semantic", "Semantic (split where the meaning changes)"),
+    ("fixed", "Fixed size with overlap"),
 ]
 
 
@@ -127,25 +125,33 @@ def set_key(provider: str, key: str) -> None:
 
 
 # ============================================================ themes
-# Two themes in the same style as the website: "midnight" (dark navy) and "paper" (light),
+# Two themes in the same soft style as the website: "Midnight" (dark) and "Paper" (light),
 # with pink as the only accent. apply_theme() gives the colours to Qt as a palette (standard
 # widgets) and a style sheet (QSS, Qt's CSS). The chat and source panes read the same colours.
 
 THEMES = {
     "dark": {
-        "label": "midnight",
-        "bg": "#0b1220", "panel": "#0f1a2b", "panel_alt": "#15233a", "border": "#1e2b41",
-        "text": "#dbe3f0", "muted": "#7d8ca3", "accent": "#ff5c9a", "accent_soft": "rgba(255, 92, 154, 30)",
-        "accent_text": "#1a0710", "user_bubble": "#17263f", "bot_bubble": "#0f1a2b", "highlight": "#5a2440",
+        "label": "Midnight",
+        "bg": "#0f131b", "panel": "#161b25", "panel_alt": "#1f2531", "border": "#262d3a",
+        "text": "#eaedf3", "muted": "#7f889a", "accent": "#ff6fa5", "accent_soft": "rgba(255, 111, 165, 34)",
+        "accent_text": "#ffffff", "user_bubble": "#232a38", "bot_bubble": "#161b25", "highlight": "#5c2a44",
+        # the glass chat bar: a see-through fill that is lighter at the top, and a bright edge
+        "glass_top": "rgba(255, 255, 255, 20)", "glass_bottom": "rgba(255, 255, 255, 6)",
+        "glass_edge": "rgba(255, 255, 255, 34)",
     },
     "light": {
-        "label": "paper",
-        "bg": "#f6f7f9", "panel": "#ffffff", "panel_alt": "#eef1f5", "border": "#dde2ea",
-        "text": "#18202d", "muted": "#6f7b8c", "accent": "#d0336f", "accent_soft": "rgba(208, 51, 111, 26)",
-        "accent_text": "#ffffff", "user_bubble": "#e9edf3", "bot_bubble": "#ffffff", "highlight": "#f7d3e1",
+        "label": "Paper",
+        "bg": "#f5f5f7", "panel": "#ffffff", "panel_alt": "#ececf0", "border": "#e3e3e8",
+        "text": "#1d1d1f", "muted": "#7a7f88", "accent": "#e0457f", "accent_soft": "rgba(224, 69, 127, 26)",
+        "accent_text": "#ffffff", "user_bubble": "#e8e8ed", "bot_bubble": "#ffffff", "highlight": "#f8d2e0",
+        "glass_top": "rgba(245, 245, 250, 235)", "glass_bottom": "rgba(236, 236, 242, 190)",
+        "glass_edge": "rgba(0, 0, 0, 22)",
     },
 }
-MONO = '"Cascadia Code", "Consolas"'
+# One typeface everywhere: Inter (SIL Open Font License, files in fonts/), a close cousin of
+# Apple's SF Pro. apply_theme() loads it from the fonts folder the first time.
+FONT = '"Inter"'
+FONT_FOLDER = Path(__file__).parent / "fonts"
 
 # The tick in checkboxes and the arrow in drop-downs. Qt style sheets need image files,
 # so these two tiny SVGs are written next to settings.json the first time.
@@ -167,45 +173,50 @@ def icon_path(name: str) -> str:
 
 def stylesheet(c: dict) -> str:
     return f"""
-    QWidget {{ font-family: "Segoe UI"; font-size: 10pt; color: {c['text']}; }}
+    QWidget {{ font-family: {FONT}; font-size: 10pt; color: {c['text']}; }}
     QMainWindow, QDialog, QWizard, QWizardPage {{ background: {c['bg']}; }}
-    QFrame#panel {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: 12px; }}
-    QLabel#title {{ font-family: {MONO}; font-size: 16pt; font-weight: 600; }}
+    QFrame#panel {{ background: {c['panel']}; border: none; border-radius: 16px; }}
+    QLabel#title {{ font-size: 17pt; font-weight: 700; }}
     QLabel#subtitle {{ color: {c['muted']}; font-size: 9pt; }}
-    QLabel#heading {{ font-family: {MONO}; font-size: 10pt; }}
+    QLabel#heading {{ font-size: 10.5pt; font-weight: 600; }}
     QLabel#hint {{ color: {c['muted']}; font-size: 9pt; }}
     QTextBrowser, QListWidget {{ background: transparent; border: none; }}
-    QListWidget::item {{ padding: 6px 4px; border-radius: 6px; }}
+    QListWidget::item {{ padding: 7px 6px; border-radius: 8px; }}
     QListWidget::item:selected {{ background: {c['panel_alt']}; color: {c['text']}; }}
     QListWidget::item:hover {{ background: {c['panel_alt']}; }}
     QLineEdit, QComboBox {{
-        background: {c['bg']}; border: 1px solid {c['border']}; border-radius: 8px; padding: 6px 8px; }}
-    QComboBox {{ font-family: {MONO}; font-size: 9pt; }}
-    QLineEdit:focus {{ border: 1px solid {c['accent']}; }}
+        background: {c['panel_alt']}; border: 1px solid transparent; border-radius: 10px; padding: 7px 10px; }}
+    QLineEdit:focus, QComboBox:focus {{ border: 1px solid {c['accent']}; }}
     QComboBox::drop-down {{ border: none; width: 24px; }}
     QComboBox::down-arrow {{ image: url("{icon_path('chevron.svg')}"); width: 14px; height: 14px; }}
-    QComboBox QAbstractItemView {{ background: {c['panel']}; border: 1px solid {c['border']};
+    QComboBox QAbstractItemView {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: 8px;
         selection-background-color: {c['accent']}; selection-color: {c['accent_text']}; }}
     QSpinBox, QDoubleSpinBox {{ min-height: 26px; }}
-    QLineEdit#ask {{ padding: 10px 14px; border-radius: 10px; font-size: 10.5pt; }}
-    QPushButton {{ font-family: {MONO}; font-size: 9pt; background: transparent; border: 1px solid {c['border']};
-        border-radius: 8px; padding: 7px 14px; }}
-    QPushButton:hover {{ background: {c['panel_alt']}; }}
+    QLineEdit#ask {{
+        padding: 12px 18px; border-radius: 22px; font-size: 10.5pt; border: 1px solid {c['glass_edge']};
+        background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {c['glass_top']}, stop:1 {c['glass_bottom']}); }}
+    QLineEdit#ask:focus {{ border: 1px solid {c['accent']}; }}
+    QPushButton {{ font-size: 9.5pt; font-weight: 500; background: {c['panel_alt']}; border: none;
+        border-radius: 10px; padding: 8px 14px; }}
+    QPushButton:hover {{ background: {c['border']}; }}
     QPushButton:disabled {{ color: {c['muted']}; }}
-    QPushButton#primary {{ background: {c['accent_soft']}; color: {c['accent']}; border: 1px solid {c['accent']}; }}
-    QPushButton#primary:hover {{ background: {c['accent']}; color: {c['accent_text']}; }}
-    QPushButton#primary:disabled {{ background: transparent; color: {c['muted']}; border: 1px solid {c['border']}; }}
+    QPushButton#primary {{ background: {c['accent']}; color: {c['accent_text']}; }}
+    QPushButton#primary:hover {{ background: {c['accent']}; border: 1px solid {c['glass_edge']}; }}
+    QPushButton#primary:disabled {{ background: {c['panel_alt']}; color: {c['muted']}; }}
+    QPushButton#send {{ background: {c['accent']}; color: {c['accent_text']}; border-radius: 22px;
+        font-size: 13pt; font-weight: 600; padding: 0; }}
+    QPushButton#send:disabled {{ background: {c['panel_alt']}; color: {c['muted']}; }}
     QPushButton#ghost {{ background: transparent; border: none; color: {c['muted']}; padding: 4px 8px; }}
     QPushButton#ghost:hover {{ color: {c['accent']}; }}
-    QTabWidget::pane {{ border: 1px solid {c['border']}; border-radius: 8px; background: {c['panel']}; }}
-    QTabBar::tab {{ font-family: {MONO}; background: transparent; padding: 8px 16px; color: {c['muted']}; }}
+    QTabWidget::pane {{ border: none; border-radius: 12px; background: {c['panel']}; }}
+    QTabBar::tab {{ background: transparent; padding: 8px 16px; color: {c['muted']}; font-weight: 500; }}
     QTabBar::tab:selected {{ color: {c['accent']}; border-bottom: 2px solid {c['accent']}; }}
-    QListWidget::indicator, QCheckBox::indicator {{ width: 15px; height: 15px; border-radius: 4px;
+    QListWidget::indicator, QCheckBox::indicator {{ width: 16px; height: 16px; border-radius: 5px;
         border: 1.5px solid {c['muted']}; background: {c['panel']}; }}
     QListWidget::indicator:checked, QCheckBox::indicator:checked {{
         background: {c['accent']}; border: 1.5px solid {c['accent']}; image: url("{icon_path('check.svg')}"); }}
     QSplitter::handle {{ background: transparent; }}
-    QStatusBar {{ color: {c['muted']}; font-family: {MONO}; font-size: 8.5pt; }}
+    QStatusBar {{ color: {c['muted']}; font-size: 8.5pt; }}
     QScrollBar:vertical {{ background: transparent; width: 10px; }}
     QScrollBar::handle:vertical {{ background: {c['border']}; border-radius: 5px; min-height: 30px; }}
     QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
@@ -231,6 +242,9 @@ def apply_theme(app, name: str) -> dict:
     if not app.property("blush_styled"):
         app.setStyle("Fusion")
         app.setProperty("blush_styled", True)
+        for ttf in FONT_FOLDER.glob("Inter-*.ttf"):       # bundled Inter: same look on every PC
+            QFontDatabase.addApplicationFont(str(ttf))
+        app.setFont(QFont("Inter", 10))
     app.setPalette(palette(c))
     app.setStyleSheet(stylesheet(c))
     return c
@@ -466,10 +480,9 @@ class SettingsDialog(QDialog):
         dev = QWidget()
         d = QFormLayout(dev)
         self.chunking = QComboBox()
-        for sid, text, ready in CHUNKING_STRATEGIES:
-            self.chunking.addItem(text if ready else f"{text}  (coming soon)", sid)
-            self.chunking.model().item(self.chunking.count() - 1).setEnabled(ready)
-        self.chunking.setCurrentIndex(self.chunking.findData(settings["chunking"]))
+        for sid, text in CHUNKING_STRATEGIES:
+            self.chunking.addItem(text, sid)
+        self.chunking.setCurrentIndex(max(0, self.chunking.findData(settings["chunking"])))
         d.addRow("Chunking strategy", self.chunking)
         self.chunk_size = QSpinBox()
         self.chunk_size.setRange(100, 4000)
@@ -642,7 +655,7 @@ class BlushWindow(QMainWindow):
 
     def build_top_bar(self):
         bar = QHBoxLayout()
-        title = text_label('blush<span style="color:#ff5c9a">_</span>', "title")
+        title = text_label('blush<span style="color:#ff6fa5">.</span>', "title")
         title.setWordWrap(False)
         subtitle = text_label("Brain Library for Understanding Stored Handouts", "subtitle")
         subtitle.setWordWrap(False)
@@ -650,16 +663,8 @@ class BlushWindow(QMainWindow):
         bar.addSpacing(10)
         bar.addWidget(subtitle, 0, Qt.AlignBottom)
         bar.addStretch()
-        self.theme_box = QComboBox()
-        for name, t in THEMES.items():
-            self.theme_box.addItem(f"theme: {t['label']}", name)
-        self.theme_box.setCurrentIndex(self.theme_box.findData(self.settings["theme"]))
-        # Wait until the drop-down has closed before restyling the whole app.
-        self.theme_box.currentIndexChanged.connect(
-            lambda: QTimer.singleShot(0, lambda: self.set_theme(self.theme_box.currentData())))
-        settings_btn = QPushButton("settings")
+        settings_btn = QPushButton("Settings")            # the theme is in here too
         settings_btn.clicked.connect(self.open_settings)
-        bar.addWidget(self.theme_box)
         bar.addWidget(settings_btn)
         return bar
 
@@ -669,7 +674,7 @@ class BlushWindow(QMainWindow):
 
         lib, lay = panel()
         head = QHBoxLayout()
-        head.addWidget(text_label('<span style="color:#ff5c9a">/</span> library', "heading"))
+        head.addWidget(text_label("Library", "heading"))
         head.addStretch()
         self.library_count = text_label("", "hint")
         head.addWidget(self.library_count)
@@ -685,10 +690,10 @@ class BlushWindow(QMainWindow):
         self.library_stack.addWidget(self.library)
         lay.addWidget(self.library_stack, 1)
         row = QHBoxLayout()
-        add_btn = QPushButton("+ add files")
+        add_btn = QPushButton("+  Add files")
         add_btn.setObjectName("primary")
         add_btn.clicked.connect(self.pick_files)
-        remove_btn = QPushButton("remove")
+        remove_btn = QPushButton("Remove")
         remove_btn.clicked.connect(self.remove_selected)
         row.addWidget(add_btn, 1)
         row.addWidget(remove_btn)
@@ -697,9 +702,9 @@ class BlushWindow(QMainWindow):
 
         chats, lay = panel()
         head = QHBoxLayout()
-        head.addWidget(text_label('<span style="color:#ff5c9a">/</span> chats', "heading"))
+        head.addWidget(text_label("Chats", "heading"))
         head.addStretch()
-        new_btn = QPushButton("+ new chat")
+        new_btn = QPushButton("+ New chat")
         new_btn.setObjectName("ghost")
         new_btn.clicked.connect(lambda: self.open_chat(None))
         head.addWidget(new_btn)
@@ -724,11 +729,12 @@ class BlushWindow(QMainWindow):
         row = QHBoxLayout()
         self.question = QLineEdit()
         self.question.setObjectName("ask")
-        self.question.setPlaceholderText("> ask about your documents")
+        self.question.setPlaceholderText("Ask about your documents")
         self.question.returnPressed.connect(self.ask)
-        self.send_btn = QPushButton("ask ⏎")
-        self.send_btn.setObjectName("primary")
-        self.send_btn.setMinimumHeight(38)
+        self.send_btn = QPushButton("↑")
+        self.send_btn.setObjectName("send")
+        self.send_btn.setToolTip("Ask (Enter)")
+        self.send_btn.setFixedSize(44, 44)
         self.send_btn.clicked.connect(self.ask)
         row.addWidget(self.question, 1)
         row.addWidget(self.send_btn)
@@ -737,8 +743,8 @@ class BlushWindow(QMainWindow):
 
     def build_source(self):
         frame, lay = panel()
-        lay.addWidget(text_label('<span style="color:#ff5c9a">/</span> source', "heading"))
-        self.source_where = text_label("Click a [n] citation in an answer to see where it came from.", "hint")
+        lay.addWidget(text_label("Source", "heading"))
+        self.source_where = text_label("Click a citation number in an answer to see where it came from.", "hint")
         lay.addWidget(self.source_where)
         self.source = QTextBrowser()
         lay.addWidget(self.source, 1)
@@ -781,8 +787,6 @@ class BlushWindow(QMainWindow):
         self.settings["theme"] = name
         save_settings(self.settings)
         self.colors = apply_theme(QApplication.instance(), name)
-        if self.theme_box.currentData() != name:
-            self.theme_box.setCurrentIndex(self.theme_box.findData(name))
         self.render_chat()
         if self.current_citation:
             self.open_citation(*self.current_citation)   # redraw the highlight in the new colour
@@ -920,7 +924,7 @@ class BlushWindow(QMainWindow):
         self.current_citation = None
         self.chat_title.setText(self.chats[index]["title"] if index is not None else "New chat")
         self.source.clear()
-        self.source_where.setText("Click a [n] citation in an answer to see where it came from.")
+        self.source_where.setText("Click a citation number in an answer to see where it came from.")
         self.refresh_chat_list()
         self.render_chat()
 
@@ -993,14 +997,14 @@ class BlushWindow(QMainWindow):
     def render_chat(self, thinking=False):
         c = self.colors
         self.chat.document().setDefaultStyleSheet(
-            f"a {{ color: {c['accent']}; text-decoration: none; font-family: Consolas; }}")
+            f"a {{ color: {c['accent']}; text-decoration: none; font-weight: 600; }}")
         parts = []
         messages = self.current_messages()
         if not messages and not thinking:
             parts.append(f'<p style="color:{c["muted"]}"><br><br><br>'
-                         f'<span style="font-size:20pt; color:{c["text"]}">ask your </span>'
-                         f'<span style="font-size:20pt; color:{c["accent"]}">handouts</span>'
-                         f'<span style="font-size:20pt; color:{c["text"]}">.</span><br><br>'
+                         f'<span style="font-size:20pt; font-weight:700; color:{c["text"]}">Ask your </span>'
+                         f'<span style="font-size:20pt; font-weight:700; color:{c["accent"]}">handouts</span>'
+                         f'<span style="font-size:20pt; font-weight:700; color:{c["text"]}">.</span><br><br>'
                          f'Blush answers only from the ticked files, and shows where each answer came from.</p>')
         for n, m in enumerate(messages):
             if m["role"] == "user":
@@ -1008,7 +1012,7 @@ class BlushWindow(QMainWindow):
             else:
                 parts.append(self.bubble(self.answer_html(n, m), c["bot_bubble"]))
         if thinking:
-            parts.append(self.bubble(f'<span style="color:{c["muted"]}; font-family:Consolas">blush is thinking…</span>', c["bot_bubble"]))
+            parts.append(self.bubble(f'<span style="color:{c["muted"]}">Blush is thinking…</span>', c["bot_bubble"]))
         for note in self.notes:
             color = "#d0342c" if note["error"] else c["muted"]
             parts.append(f'<p style="color:{color}; font-size:9pt">{html.escape(note["text"])}</p>')
@@ -1025,7 +1029,7 @@ class BlushWindow(QMainWindow):
         c = self.colors
         text = html.escape(m["text"]).replace("\n", "<br>")
         text = re.sub(r"\[chunk (\d+)\]", lambda g: f'<a href="cite:{n}:{g.group(1)}">[{g.group(1)}]</a>', text)
-        out = f'<span style="color:{c["muted"]}; font-family:Consolas; font-size:9pt">blush</span><br>{text}'
+        out = f'<span style="color:{c["muted"]}; font-size:9pt; font-weight:600">Blush</span><br>{text}'
         hits = m.get("hits", [])
         if m["kind"] == "idk" and hits:
             out += f'<br><span style="color:{c["muted"]}; font-size:9pt">Best match scored {hits[0]["score"]:.2f}, below the cutoff of {m["cutoff"]}.</span>'

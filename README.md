@@ -43,6 +43,7 @@ Three strategies are built in. The desktop app lets you switch under Settings > 
 | --- | --- |
 | `core.py` | The pipeline: settings and system prompt, chunking, file loaders, ChromaDB store, LLM calls |
 | `app.py` | Desktop app (PySide6): library, chats, cited answers, source pane, setup wizard, developer settings |
+| `fonts/`, `web/static/fonts/` | Inter, the bundled typeface (SIL Open Font License) |
 | `web/` | Website: FastAPI backend (`server.py`), security layer (`security.py`), HTML/CSS/JS page |
 | `learning/` | The seven learning steps, each runnable on its own, plus sample documents and an evaluation set |
 
