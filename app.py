@@ -1109,7 +1109,7 @@ def main():
                 os.environ.pop(name, None)
         core.use(settings["provider"], get_key(settings["provider"]))
         window.set_theme(settings["theme"])
-    window.show()
+    window.showMaximized()   # fill the screen; un-maximizing goes back to 1360 x 800
     sys.exit(app.exec())
 
 
