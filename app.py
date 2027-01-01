@@ -19,9 +19,11 @@ import html
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import time
 import uuid
+from contextlib import closing
 from pathlib import Path
 
 from PySide6.QtCore import QFileInfo, QObject, QRunnable, Qt, QThreadPool, QTimer, Signal, Slot
@@ -46,7 +48,8 @@ DATA = Path(os.environ.get("BLUSH_DATA") or Path(os.environ.get("LOCALAPPDATA", 
 LIBRARY = DATA / "library"          # Blush's own copies of your files
 DB = DATA / "db"
 SETTINGS_FILE = DATA / "settings.json"
-CHATS_FILE = DATA / "chats.json"
+CHATS_DB = DATA / "chats.db"        # chat history (SQLite)
+OLD_CHATS_FILE = DATA / "chats.json"   # before 2 Jan 2027: copied into chats.db once, then kept as .bak
 KEYRING_SERVICE = os.environ.get("BLUSH_KEYRING", "Blush")
 
 DEFAULTS = {
@@ -105,12 +108,56 @@ def save_settings(settings: dict) -> None:
     _write_json(SETTINGS_FILE, settings)
 
 
+# ---------- chat history: SQLite ----------
+# Two tables. Asking a question adds one row to messages, so saving stays just as fast
+# however many chats you have (a JSON file had to be rewritten whole every time).
+#   chats     id, title, created               one row per chat
+#   messages  chat_id, position, data (JSON)   one row per question or answer, in order
+# sqlite3 comes with Python. Each call opens a short connection, commits and closes.
+
+def _chat_db():
+    DATA.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(CHATS_DB)
+    con.execute("CREATE TABLE IF NOT EXISTS chats (id TEXT PRIMARY KEY, title TEXT NOT NULL, created REAL NOT NULL)")
+    con.execute("CREATE TABLE IF NOT EXISTS messages (chat_id TEXT NOT NULL, position INTEGER NOT NULL, "
+                "data TEXT NOT NULL, PRIMARY KEY (chat_id, position))")
+    return con
+
+
 def load_chats() -> list:
-    return _read_json(CHATS_FILE, [])
+    """Every chat with its messages, newest first. Copies an old chats.json in the first time."""
+    with closing(_chat_db()) as con, con:
+        if OLD_CHATS_FILE.exists() and not con.execute("SELECT 1 FROM chats LIMIT 1").fetchone():
+            for chat in _read_json(OLD_CHATS_FILE, []):
+                con.execute("INSERT OR IGNORE INTO chats VALUES (?, ?, ?)", (chat["id"], chat["title"], chat["created"]))
+                con.executemany("INSERT OR IGNORE INTO messages VALUES (?, ?, ?)",
+                                [(chat["id"], i, json.dumps(m, ensure_ascii=False)) for i, m in enumerate(chat["messages"])])
+        if OLD_CHATS_FILE.exists():
+            OLD_CHATS_FILE.replace(OLD_CHATS_FILE.with_name("chats.json.bak"))   # keep the old file as a backup
+        chats = [{"id": i, "title": title, "created": created, "messages": []}
+                 for i, title, created in con.execute("SELECT id, title, created FROM chats ORDER BY created DESC")]
+        by_id = {c["id"]: c for c in chats}
+        for chat_id, data in con.execute("SELECT chat_id, data FROM messages ORDER BY chat_id, position"):
+            if chat_id in by_id:
+                by_id[chat_id]["messages"].append(json.loads(data))
+    return chats
 
 
-def save_chats(chats: list) -> None:
-    _write_json(CHATS_FILE, chats)
+def add_chat(chat: dict) -> None:
+    with closing(_chat_db()) as con, con:
+        con.execute("INSERT INTO chats VALUES (?, ?, ?)", (chat["id"], chat["title"], chat["created"]))
+
+
+def add_message(chat_id: str, position: int, message: dict) -> None:
+    with closing(_chat_db()) as con, con:
+        con.execute("INSERT OR REPLACE INTO messages VALUES (?, ?, ?)",
+                    (chat_id, position, json.dumps(message, ensure_ascii=False)))
+
+
+def delete_chat_rows(chat_id: str) -> None:
+    with closing(_chat_db()) as con, con:
+        con.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
+        con.execute("DELETE FROM chats WHERE id = ?", (chat_id,))
 
 
 def get_key(provider: str) -> str | None:
@@ -938,8 +985,8 @@ class BlushWindow(QMainWindow):
     def delete_chat(self, index):
         if QMessageBox.question(self, "Delete chat?", f"Delete \"{self.chats[index]['title']}\"?") != QMessageBox.Yes:
             return
+        delete_chat_rows(self.chats[index]["id"])
         del self.chats[index]
-        save_chats(self.chats)
         self.open_chat(0 if self.chats else None)
 
     # ----- asking -----
@@ -955,13 +1002,15 @@ class BlushWindow(QMainWindow):
         if self.chat_index is None:                 # first question starts a saved chat
             title = question if len(question) <= 40 else question[:38] + "…"
             self.chats.insert(0, {"id": uuid.uuid4().hex, "title": title, "created": time.time(), "messages": []})
+            add_chat(self.chats[0])
             self.chat_index = 0
             self.chat_title.setText(title)
             self.refresh_chat_list()
         self.notes = []
         self.question.clear()
-        self.current_messages().append({"role": "user", "text": question})
-        save_chats(self.chats)
+        chat = self.chats[self.chat_index]
+        chat["messages"].append({"role": "user", "text": question})
+        add_message(chat["id"], len(chat["messages"]) - 1, chat["messages"][-1])
         self.set_busy(True, "Searching your documents…")
         self.render_chat(thinking=True)
         s = self.settings
@@ -985,7 +1034,7 @@ class BlushWindow(QMainWindow):
     def show_answer(self, result):
         chat = next(c for c in self.chats if c["id"] == result.pop("chat_id"))
         chat["messages"].append(result)
-        save_chats(self.chats)
+        add_message(chat["id"], len(chat["messages"]) - 1, result)
         self.set_busy(False, "Ready.")
         self.render_chat()
         if result["kind"] == "passages" and result["hits"]:
