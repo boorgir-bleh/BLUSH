@@ -60,7 +60,7 @@ QUESTIONS_PER_IP = env_int("QUESTIONS_PER_IP", 40)              # per day: stops
 REQUESTS_PER_MINUTE = env_int("REQUESTS_PER_MINUTE", 30)        # questions + uploads, per IP
 MAX_TOTAL_MB = env_int("MAX_TOTAL_MB", 2000)                    # all visitors together: protects the disk
 MAX_TEXT_CHARS = env_int("MAX_TEXT_CHARS", 500_000)             # per file: about 1,100 chunks to embed
-CHUNK_SIZE, OVERLAP = 500, 50                                    # measured best in Step 7
+CHUNK_SIZE, OVERLAP, STRATEGY = 800, 80, "parent_child"          # measured best in Step 7 (35/36, MRR 0.98)
 core.GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 COOKIE = "blush_session"
 # Where visitors download the desktop app (which saves documents and chats on their own computer).
@@ -204,7 +204,7 @@ def upload(request: Request, response: Response, files: list[UploadFile] = File(
                 (folder / name).unlink(missing_ok=True)
                 skipped.append(f"{name} ({'could not be read' if chars < 0 else 'too much text'})")
     with lock:
-        core.index_folder(collection(sid), folder, embedder, CHUNK_SIZE, OVERLAP)
+        core.index_folder(collection(sid), folder, embedder, CHUNK_SIZE, OVERLAP, STRATEGY)
     return {**library_info(sid), "skipped": skipped}
 
 
@@ -219,7 +219,7 @@ def remove_file(name: str, request: Request, response: Response):
     if clean:
         (library_dir(sid) / clean).unlink(missing_ok=True)
     with lock:
-        core.index_folder(collection(sid), library_dir(sid), embedder, CHUNK_SIZE, OVERLAP)
+        core.index_folder(collection(sid), library_dir(sid), embedder, CHUNK_SIZE, OVERLAP, STRATEGY)
     return library_info(sid)
 
 

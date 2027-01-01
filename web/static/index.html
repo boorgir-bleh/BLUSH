@@ -91,7 +91,7 @@
       <label>Minimum score (cutoff)
         <input id="min-score" type="number" min="0" max="1" step="0.01" value="0.58"></label>
       <label class="check"><input id="debug" type="checkbox"> Debug view: show retrieved chunks and scores</label>
-      <p class="hint">Chunking is fixed-size, 500 characters with 50 overlap (measured best in Step 7).
+      <p class="hint">Chunking is parent-child: small chunks are searched, and the AI reads the 800-character passage around the best ones (measured best in Step 7).
         These settings are saved in this browser only.</p>
       <div class="row end"><button class="btn primary">Done</button></div>
     </form>

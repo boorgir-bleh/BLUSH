@@ -10,14 +10,14 @@ Blush is a retrieval-augmented generation (RAG) app, built step by step as a lea
 - Splits them into chunks, embeds them locally with Nomic Embed v1.5 and stores them in ChromaDB
 - For each question, finds the best-matching chunks in the files you tick, and has an LLM (Google Gemini by default, Claude as an option) answer from those chunks only
 - Cites every fact as `[1]`, `[2]`; click a citation to see the source document with the passage highlighted
-- Says "I don't know" without calling the LLM when nothing scores above a similarity cutoff (0.58, chosen by evaluation)
+- Says "I don't know" without calling the LLM when nothing scores above a similarity cutoff (0.58, chosen by evaluation), and the prompt makes the LLM say it too when the passages don't contain the answer
 
 ## How it works
 
 ```
-indexing    file ─► sections (page, slide, row…) ─► 500-char chunks, 50 overlap
+indexing    file ─► sections (page, slide, row…) ─► 800-char parents ─► ~266-char children (embedded)
                  ─► Nomic embeddings (768 numbers, run locally) ─► ChromaDB
-answering   question ─► embed ─► top 3 chunks (ticked files only)
+answering   question ─► embed ─► best children ─► their top 3 parents (ticked files only)
                  ─► best score < 0.58 ? "I don't know" : LLM with the chunks ─► cited answer
 ```
 
@@ -25,11 +25,11 @@ Unchanged files are skipped on re-index using a SHA-256 fingerprint of the file 
 
 ## Chunking strategies
 
-The desktop app offers three strategies under Settings > Developer:
+Three strategies are built in. The desktop app lets you switch under Settings > Developer:
 
-- **Fixed size:** 500 characters with 50 overlap (the default)
-- **Semantic:** embed each sentence and cut where neighbouring sentences' similarity drops most (lowest 25%), capped at 500 characters
-- **Parent-child:** search small ~166-character children for precision, but send the AI their 500-character parent for context, with duplicate parents merged
+- **Parent-child (the default, 800 / 80):** search small ~266-character children for precision, but send the AI their 800-character parent for context, with duplicate parents merged
+- **Semantic:** embed each sentence and cut where neighbouring sentences' similarity drops most (lowest 25%), capped at the chunk size
+- **Fixed size:** cut every N characters with overlap
 
 ## Project layout
 
@@ -53,15 +53,18 @@ python -m venv .venv
 
 ## Evaluation
 
-`learning/step7_evaluate.py` runs 20 answerable and 6 unanswerable questions across chunk sizes, top-k values and cutoffs. With 500-character chunks: hit@1 19/20, hit@3 19/20, hit@5 20/20, MRR 0.96. The 0.58 cutoff blocks 5 of 6 off-topic questions and none of the real ones.
+`learning/step7_evaluate.py` runs 45 questions: 36 answerable and 9 off-topic. They cover short, tidy notes and a long, rambling lecture transcript with no headings, and include near-miss off-topic questions (for example, asking about the telephone in a lecture about the steam engine). It compares strategies, chunk sizes, top-k values and cutoffs.
 
-| Strategy (500/50) | Chunks | hit@1 | hit@3 | MRR |
-| --- | --- | --- | --- | --- |
-| Fixed | 18 | 19/20 | 19/20 | 0.96 |
-| Semantic | 22 | 16/20 | 19/20 | 0.89 |
-| Parent-child | 31 | 19/20 | 19/20 | 0.96 |
+| Setup | hit@1 | MRR | Long transcript hit@1 |
+| --- | --- | --- | --- |
+| **Parent-child 800** (default) | **35/36** | **0.98** | **16/16** |
+| Semantic 800 | 35/36 | 0.98 | 16/16 |
+| Fixed 1000 | 34/36 | 0.96 | — |
+| Fixed 500 (original default) | 31/36 | 0.92 | 13/16 |
 
-On these short, well-structured sample documents, fixed-size chunking is as good or better. The loaders already split by page, slide, row and heading, so semantic splitting has little left to find. The website therefore keeps fixed-size, and the others stay options for long, unstructured documents.
+**Why parent-child over semantic:** they tied on accuracy. Parent-child indexes about twice as fast, because semantic embeds every sentence to find topic shifts. It also has no threshold to tune, and its results stayed stable between runs. It's never worse than fixed-size on short documents either.
+
+**What the tests exposed:** near-miss off-topic questions score 0.57–0.72, overlapping the lowest real answer (0.59). So the similarity cutoff alone blocks only the obvious ones (4 of 9). The second layer is the system prompt's "I don't know" rule, checked with a live Gemini call. A near-miss question that passed the cutoff at 0.588 got *"I don't know. The documents don't cover that."*
 
 ## Website security
 

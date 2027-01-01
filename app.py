@@ -55,9 +55,9 @@ DEFAULTS = {
     "provider": "gemini",
     "gemini_model": "gemini-3.5-flash-lite",
     # Developer settings
-    "chunking": "fixed",
-    "chunk_size": 500,
-    "overlap": 50,
+    "chunking": "parent_child",
+    "chunk_size": 800,
+    "overlap": 80,
     "top_k": 3,
     "min_score": 0.58,
     "debug": False,
@@ -498,7 +498,7 @@ class SettingsDialog(QDialog):
         self.error = hint("")
         d.addRow("", self.error)
         d.addRow("", hint("Changing chunking, chunk size or overlap re-indexes every file. "
-                          "Measured best on the samples (Step 7): 500 / 50, top k 3, cutoff 0.58."))
+                          "Measured best on the samples (Step 7): parent-child, 800 / 80, top k 3, cutoff 0.58."))
         tabs.addTab(dev, "Developer")
 
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)

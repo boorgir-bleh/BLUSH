@@ -90,9 +90,11 @@ def main() -> None:
         print(f"{size:>8}/{overlap:<3} {col.count():>7} "
               + " ".join(f"{h:>4}/{len(ranks):<2}" for h in hits) + f" {mrr:>6.2f}")
 
-    # ---- Chunking strategies at the same size (500/50) ----
-    print("\n=== Chunking strategy (500/50) ===")
-    print(f"{'strategy':>13} {'chunks':>7} {'index s':>8} " + " ".join(f"{'hit@'+str(k):>7}" for k in K_VALUES)
+    # ---- Chunking strategies, reported separately for short files and the long transcript ----
+    groups = {"all": lambda q: True, "short": lambda q: q.get("group") == "short",
+              "long": lambda q: q.get("group") == "long"}
+    print("\n=== Chunking strategy (500/50), by document type ===")
+    print(f"{'strategy':>13} {'group':>6} {'chunks':>7} {'index s':>8} " + " ".join(f"{'hit@'+str(k):>7}" for k in K_VALUES)
           + f" {'MRR':>6} {'off-topic blocked':>18}")
     for strategy in store.STRATEGIES:
         col = client.get_or_create_collection(f"eval_{strategy}", metadata={"hnsw:space": "cosine"},
@@ -101,10 +103,30 @@ def main() -> None:
         store.index_folder(col, DOCUMENTS, embedder, 500, 50, strategy)
         seconds = time.time() - t0
         results = run_questions(col, questions, q_vectors, max_k)
-        ranks, hits, mrr = score(questions, results)
-        blocked = sum(1 for q, r in zip(questions, results) if not q["source"] and r[0]["score"] < MIN_SCORE)
-        print(f"{strategy:>13} {col.count():>7} {seconds:>8.1f} "
-              + " ".join(f"{h:>4}/{len(ranks):<2}" for h in hits) + f" {mrr:>6.2f} {blocked:>12}/{len(unanswerable)}")
+        for name, keep in groups.items():
+            qs = [(q, r) for q, r in zip(questions, results) if keep(q)]
+            ranks, hits, mrr = score([q for q, _ in qs], [r for _, r in qs])
+            off = [r for q, r in qs if not q["source"]]
+            blocked = sum(1 for r in off if r[0]["score"] < MIN_SCORE)
+            print(f"{strategy if name == 'all' else '':>13} {name:>6} {col.count() if name == 'all' else '':>7} "
+                  f"{f'{seconds:.1f}' if name == 'all' else '':>8} "
+                  + " ".join(f"{h:>4}/{len(ranks):<2}" for h in hits) + f" {mrr:>6.2f} {blocked:>12}/{len(off)}")
+
+    # ---- The long transcript only: does a different chunk size change the winner? ----
+    long_qs = [q for q in questions if q.get("group") == "long"]
+    long_vecs = [v for q, v in zip(questions, q_vectors) if q.get("group") == "long"]
+    print("\n=== Long transcript only: strategy x chunk size (hit@1 / hit@3 / MRR) ===")
+    sizes = [(300, 30), (500, 50), (800, 80)]
+    print(f"{'strategy':>13} " + " ".join(f"{f'{s}/{o}':>20}" for s, o in sizes))
+    for strategy in store.STRATEGIES:
+        cells = []
+        for size, overlap in sizes:
+            col = client.get_or_create_collection(f"long_{strategy}_{size}", metadata={"hnsw:space": "cosine"},
+                                                  embedding_function=None)
+            store.index_folder(col, DOCUMENTS, embedder, size, overlap, strategy)
+            ranks, hits, mrr = score(long_qs, run_questions(col, long_qs, long_vecs, max_k))
+            cells.append(f"{hits[0]:>2}/{len(ranks)} {hits[1]:>2}/{len(ranks)} {mrr:.2f}")
+        print(f"{strategy:>13} " + " ".join(f"{c:>20}" for c in cells))
 
     # ---- Cutoff: uses the best score only, so it doesn't depend on k ----
     default = all_results[500]

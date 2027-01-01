@@ -13,6 +13,9 @@ folder.mkdir(exist_ok=True)
 # .txt: the physics notes from Step 1
 shutil.copy(Path(__file__).parent / "sample_notes.txt", folder / "physics_notes.txt")
 
+# .txt: a long, messy lecture transcript (no headings, topics jump) for testing chunking strategies
+shutil.copy(Path(__file__).parent / "lecture_transcript.txt", folder / "lecture_transcript.txt")
+
 # .md
 (folder / "chemistry.md").write_text(
     "# Chemistry Notes\n\n## Atoms\nAn atom has a nucleus of protons and neutrons, "
