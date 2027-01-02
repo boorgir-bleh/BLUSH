@@ -10,7 +10,7 @@ Blush is a retrieval-augmented generation (RAG) app, built step by step as a lea
 
 | Desktop app | Developer settings |
 | --- | --- |
-| ![The Blush desktop app with library, chat and highlighted source](screenshots/desktop.png) | ![Settings, Developer tab: chunking strategy, size, search mode, top k and cutoff](screenshots/desktop_settings.png) |
+| ![The Blush desktop app with library, chat and highlighted source](screenshots/desktop.png) | ![Settings, Developer tab: chunking strategy, size, search mode, top k, cutoff and answer length](screenshots/desktop_settings.png) |
 
 ## What it does
 
