@@ -208,6 +208,7 @@ THEMES = {
 # One typeface everywhere: Inter (SIL Open Font License, files in fonts/), a close cousin of
 # Apple's SF Pro. apply_theme() loads it from the fonts folder the first time.
 FONT = '"Inter"'
+DISPLAY_FONT = '"Fraunces"'   # a soft serif for the logo and headings only (SIL OFL, fonts/)
 FONT_FOLDER = Path(__file__).parent / "fonts"
 
 # The tick in checkboxes and the arrow in drop-downs. Qt style sheets need image files,
@@ -338,9 +339,9 @@ def stylesheet(c: dict) -> str:
     QFrame#divider {{ background: {c['border']}; border: none; }}
     QFrame#askbar {{ border: 1px solid {c['glass_edge']}; border-radius: 26px;
         background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {c['glass_top']}, stop:1 {c['glass_bottom']}); }}
-    QLabel#title {{ font-size: 17pt; font-weight: 700; }}
+    QLabel#title {{ font-family: {DISPLAY_FONT}; font-size: 19pt; font-weight: 600; }}
     QLabel#subtitle {{ color: {c['muted']}; font-size: 9pt; }}
-    QLabel#heading {{ font-size: 10.5pt; font-weight: 600; }}
+    QLabel#heading {{ font-family: {DISPLAY_FONT}; font-size: 12pt; font-weight: 600; }}
     QLabel#hint {{ color: {c['muted']}; font-size: 9pt; }}
     QTextBrowser, QListWidget {{ background: transparent; border: none; }}
     QListWidget::item {{ padding: 7px 6px; border-radius: 8px; }}
@@ -415,7 +416,7 @@ def apply_theme(app, name: str) -> dict:
     if not app.property("blush_styled"):
         app.setStyle("Fusion")
         app.setProperty("blush_styled", True)
-        for ttf in FONT_FOLDER.glob("Inter-*.ttf"):       # bundled Inter: same look on every PC
+        for ttf in [*FONT_FOLDER.glob("Inter-*.ttf"), FONT_FOLDER / "Fraunces.ttf"]:   # bundled: same look on every PC
             QFontDatabase.addApplicationFont(str(ttf))
         app.setFont(QFont("Inter", 10))
     app.setPalette(palette(c))
@@ -1020,6 +1021,7 @@ class BlushWindow(QMainWindow):
         lay.setSpacing(10)
         head = self.card_head("Library", "‹", "Hide the library", lambda: self.show_side("left", False))
         self.library_count = tabular(text_label("", "hint"))
+        self.library_count.setWordWrap(False)         # "3 files" stays on one line next to the title
         head.insertWidget(1, self.library_count)
         head.insertSpacing(1, 8)
         lay.addLayout(head)
@@ -1468,9 +1470,9 @@ class BlushWindow(QMainWindow):
         messages = self.current_messages()
         if not messages and not thinking:
             parts.append(f'<p style="color:{c["muted"]}"><br><br><br>'
-                         f'<span style="font-size:20pt; font-weight:700; color:{c["text"]}">Ask your </span>'
-                         f'<span style="font-size:20pt; font-weight:700; color:{c["accent"]}">handouts</span>'
-                         f'<span style="font-size:20pt; font-weight:700; color:{c["text"]}">.</span><br><br>'
+                         f'<span style="font-family:Fraunces; font-size:21pt; font-weight:600; color:{c["text"]}">Ask your </span>'
+                         f'<span style="font-family:Fraunces; font-size:21pt; font-weight:600; color:{c["accent"]}">handouts</span>'
+                         f'<span style="font-family:Fraunces; font-size:21pt; font-weight:600; color:{c["text"]}">.</span><br><br>'
                          f'Blush answers only from the ticked files, and shows where each answer came from.<br><br>'
                          f'<span style="color:{c["success"] if self.library.count() else c["accent"]}">①</span> Add files'
                          f'&nbsp;&nbsp;&nbsp;<span style="color:{c["accent"] if self.library.count() else c["muted"]}">②</span> Ask a question'
