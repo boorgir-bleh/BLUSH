@@ -5,7 +5,7 @@ Blush, the desktop app. One file, in five parts:
                    Windows Credential Manager (never in a file). All in %LOCALAPPDATA%\\Blush.
     themes         "midnight" (dark navy) and "paper" (light), pink as the only accent
     setup wizard   the first-run steps: choose an AI, paste and test a key, pick a theme
-    settings window  General (theme, AI, model, key) and Developer (chunking, search mode, top k, cutoff, debug)
+    settings window  General (theme, AI, model, key) and Developer (chunking, search mode, top k, cutoff, answer length, debug)
     main window    Library and Chats on the left, the chat in the middle, the cited source on the right,
                    plus the Ctrl+K command palette, keyboard shortcuts and toasts
 
@@ -42,7 +42,7 @@ import keyring
 import json
 
 import core
-from core import MODEL_NAME, SUPPORTED, SYSTEM_PROMPT, build_prompt, load_file
+from core import MODEL_NAME, SUPPORTED, build_prompt, load_file
 
 
 # ============================================================ settings
@@ -67,6 +67,7 @@ DEFAULTS = {
     "search": "vector",
     "top_k": 3,
     "min_score": 0.58,
+    "answer_length": "medium",
     "debug": False,
     # Layout: whether the side cards are open (the collapse buttons)
     "left_open": True,
@@ -227,6 +228,106 @@ def icon_path(name: str) -> str:
     return path.as_posix()
 
 
+ARROW_PATHS = {"up": "M4 10l4-4 4 4", "down": "M4 6l4 4 4-4", "left": "M10 4l-4 4 4 4", "right": "M6 4l4 4-4 4"}
+
+
+def arrow_path(direction: str, color: str) -> str:
+    """A small scrollbar arrow in the theme's accent colour (one file per colour, so themes don't clash)."""
+    path = DATA / "icons" / f"arrow-{direction}-{color.lstrip('#')}.svg"
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">'
+                        f'<path d="{ARROW_PATHS[direction]}" fill="none" stroke="{color}" stroke-width="2" '
+                        'stroke-linecap="round" stroke-linejoin="round"/></svg>', encoding="utf-8")
+    return path.as_posix()
+
+
+def translucent(hex_color: str, alpha: int) -> str:
+    """'#ff7aa8', 120 -> 'rgba(255, 122, 168, 120)' for style sheets."""
+    r, g, b = (int(hex_color[i:i + 2], 16) for i in (1, 3, 5))
+    return f"rgba({r}, {g}, {b}, {alpha})"
+
+
+def scrollbar_qss(c: dict) -> str:
+    """Rounded, translucent-pink scrollbars with small pink arrows, in both directions."""
+    thumb, hover, track = translucent(c["accent"], 90), translucent(c["accent"], 170), translucent(c["accent"], 18)
+    css = f"""
+    QScrollBar:vertical {{ background: {track}; width: 12px; margin: 14px 0; border: none; border-radius: 6px; }}
+    QScrollBar:horizontal {{ background: {track}; height: 12px; margin: 0 14px; border: none; border-radius: 6px; }}
+    QScrollBar::handle:vertical {{ background: {thumb}; border-radius: 6px; min-height: 30px; }}
+    QScrollBar::handle:horizontal {{ background: {thumb}; border-radius: 6px; min-width: 30px; }}
+    QScrollBar::handle:hover, QScrollBar::handle:pressed {{ background: {hover}; }}
+    QScrollBar::add-page, QScrollBar::sub-page {{ background: none; }}
+    QScrollBar::sub-line:vertical {{ subcontrol-position: top; subcontrol-origin: margin; height: 14px; }}
+    QScrollBar::add-line:vertical {{ subcontrol-position: bottom; subcontrol-origin: margin; height: 14px; }}
+    QScrollBar::sub-line:horizontal {{ subcontrol-position: left; subcontrol-origin: margin; width: 14px; }}
+    QScrollBar::add-line:horizontal {{ subcontrol-position: right; subcontrol-origin: margin; width: 14px; }}
+    QScrollBar::add-line, QScrollBar::sub-line {{ background: none; border: none; }}
+    """
+    for direction in ARROW_PATHS:
+        css += f"QScrollBar::{direction}-arrow {{ image: url({arrow_path(direction, c['accent'])}); width: 10px; height: 10px; }}\n"
+    return css
+
+
+def corner_path(corner: str, color: str, r: int = 12) -> str:
+    """A filled quarter circle for one corner of a chat bubble. Qt's rich text has no
+    border-radius, so each bubble is a 3x3 table with these four images in its corners."""
+    shapes = {"tl": f"M{r} 0A{r} {r} 0 0 0 0 {r}L{r} {r}Z", "tr": f"M0 0A{r} {r} 0 0 1 {r} {r}L0 {r}Z",
+              "bl": f"M0 0A{r} {r} 0 0 0 {r} {r}L{r} 0Z", "br": f"M{r} 0A{r} {r} 0 0 1 0 {r}L0 0Z"}
+    path = DATA / "icons" / f"corner-{corner}-{color.lstrip('#')}.svg"
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f'<svg xmlns="http://www.w3.org/2000/svg" width="{r}" height="{r}" viewBox="0 0 {r} {r}">'
+                        f'<path d="{shapes[corner]}" fill="{color}"/></svg>', encoding="utf-8")
+    return path.as_posix()
+
+
+MD_HEADING = re.compile(r"^(#{1,6})\s+")
+
+
+def pretty_location(location: str) -> str:
+    """"section 'Blush on the web'" -> "Blush on the web"; "page 3" stays "page 3"."""
+    m = re.fullmatch(r"section '(.*)'", location)
+    return m.group(1) if m else location
+
+
+def markdown_spans(text: str, headings: bool = True):
+    """Markdown's **bold** and # headings, without the symbols. Returns the clean text plus
+    the (start, end) of each bold part and (start, end, level) of each heading line,
+    so the source pane can show the formatting and still find the cited chunk."""
+    lines, bold, heads, pos = [], [], [], 0
+    for line in text.split("\n"):
+        m = MD_HEADING.match(line) if headings else None
+        if m:
+            line = line[m.end():]
+        pieces = line.split("**")
+        clean = ""
+        for i, piece in enumerate(pieces):
+            if i % 2 and i < len(pieces) - 1 and piece:     # between a pair of **
+                bold.append((pos + len(clean), pos + len(clean) + len(piece)))
+            clean += piece
+        if m and clean:
+            heads.append((pos, pos + len(clean), len(m.group(1))))
+        lines.append(clean)
+        pos += len(clean) + 1
+    return "\n".join(lines), bold, heads
+
+
+def markdown_html(escaped: str) -> str:
+    """An answer from the AI, already HTML-escaped: **bold**, # headings and * bullets
+    become real formatting instead of showing the symbols."""
+    out = []
+    for line in escaped.split("\n"):
+        line = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", line)
+        m = MD_HEADING.match(line)
+        if m:
+            line = f'<span style="font-size:11pt; font-weight:700">{line[m.end():]}</span>'
+        else:
+            line = re.sub(r"^(\s*)[*-]\s+", r"\1• ", line)
+        out.append(line)
+    return "<br>".join(out)
+
+
 def stylesheet(c: dict) -> str:
     return f"""
     QWidget {{ font-family: {FONT}; font-size: 10pt; color: {c['text']}; }}
@@ -292,10 +393,7 @@ def stylesheet(c: dict) -> str:
         border-radius: 0; padding: 12px 14px; font-size: 11pt; }}
     QFrame#paletteCard QListWidget::item {{ padding: 9px 10px; }}
     QFrame#paletteCard QListWidget::item:selected {{ background: {c['accent_soft']}; color: {c['text']}; }}
-    QScrollBar:vertical {{ background: transparent; width: 10px; }}
-    QScrollBar::handle:vertical {{ background: {c['border']}; border-radius: 5px; min-height: 30px; }}
-    QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
-    """
+    """ + scrollbar_qss(c)
 
 
 def palette(c: dict) -> QPalette:
@@ -586,6 +684,12 @@ class SettingsDialog(QDialog):
         self.min_score.setDecimals(2)
         self.min_score.setValue(settings["min_score"])
         d.addRow("Minimum score (cutoff)", self.min_score)
+        self.answer_length = QComboBox()
+        for lid, text in [("short", "Short (2 or 3 sentences)"), ("medium", "Medium (1 or 2 paragraphs)"),
+                          ("long", "Long (3 to 5 paragraphs)")]:
+            self.answer_length.addItem(text, lid)
+        self.answer_length.setCurrentIndex(max(0, self.answer_length.findData(settings["answer_length"])))
+        d.addRow("Answer length", self.answer_length)
         self.debug = QCheckBox("Show retrieved chunks and scores under each answer")
         self.debug.setChecked(settings["debug"])
         d.addRow("Debug view", self.debug)
@@ -620,6 +724,7 @@ class SettingsDialog(QDialog):
             "chunking": self.chunking.currentData(), "chunk_size": self.chunk_size.value(),
             "overlap": self.overlap.value(), "search": self.search.currentData(), "top_k": self.top_k.value(),
             "min_score": round(self.min_score.value(), 2), "debug": self.debug.isChecked(),
+            "answer_length": self.answer_length.currentData(),
         }
 
     def new_key(self) -> str:
@@ -874,11 +979,7 @@ class BlushWindow(QMainWindow):
         bar.addSpacing(10)
         bar.addWidget(subtitle, 0, Qt.AlignBottom)
         bar.addStretch()
-        cmd_btn = QPushButton("Commands   Ctrl K")
-        cmd_btn.setObjectName("cmd")
-        cmd_btn.setToolTip("Everything Blush can do, searchable (Ctrl+K)")
-        cmd_btn.clicked.connect(self.open_palette)
-        bar.addWidget(cmd_btn)
+        # (2 Jan) no Commands button: Ctrl+K still opens the palette for keyboard users
         settings_btn = QPushButton("Settings")            # the theme is in here too
         settings_btn.setToolTip("Settings (Ctrl+,)")
         settings_btn.clicked.connect(self.open_settings)
@@ -984,6 +1085,7 @@ class BlushWindow(QMainWindow):
         hero_lay.addWidget(self.chat_title)
         hero_lay.addWidget(self.chat_meta)
         lay.addWidget(hero)
+        hero.setVisible(False)       # 2 Jan: header hidden so the chat has the room; the labels stay for the code
 
         self.chat = QTextBrowser()
         self.chat.setOpenLinks(False)              # citation clicks are handled by open_citation
@@ -1051,7 +1153,7 @@ class BlushWindow(QMainWindow):
                 "No files are ticked. Tick at least one in the library to ask." if not ticked else "")
         self.send_btn.setEnabled(not self.busy and bool(self.question.text().strip()) and not warn)
         self.ask_hint.setObjectName("warn" if warn else "hint")
-        self.ask_hint.setText(warn or "Blush can make mistakes. Check the highlighted source.   ·   Ctrl+K for commands")
+        self.ask_hint.setText(warn or "Blush can make mistakes. Check the highlighted source.")
         self.ask_hint.style().unpolish(self.ask_hint)    # re-read the style after the name change
         self.ask_hint.style().polish(self.ask_hint)
 
@@ -1343,7 +1445,7 @@ class BlushWindow(QMainWindow):
             return {**msg, "kind": "passages",
                     "text": "No API key is set, so here are the passages that match. Add a key in Settings to get written answers."}
         try:
-            return {**msg, "kind": "answer", "text": core.ask_llm(SYSTEM_PROMPT, build_prompt(question, hits))}
+            return {**msg, "kind": "answer", "text": core.ask_llm(core.system_prompt(self.settings["answer_length"]), build_prompt(question, hits))}
         except core.LLMError as e:
             return {**msg, "kind": "passages", "text": f"{e}\n\nHere are the passages that match."}
 
@@ -1389,22 +1491,33 @@ class BlushWindow(QMainWindow):
 
     def bubble(self, inner, color, right=False):
         align = "right" if right else "left"
-        return (f'<table align="{align}" width="80%" cellpadding="10" cellspacing="0" style="margin: 6px 0">'
-                f'<tr><td style="background:{color}">{inner}</td></tr></table><br clear="all">')
+        img = lambda corner: f'<img src="{corner_path(corner, color)}" width="12" height="12">'
+        bg = f'style="background:{color}"'
+        tiny = f'style="background:{color}; font-size:1px; line-height:1px"'   # rows only as tall as a corner
+        edge = 'style="font-size:1px; line-height:1px"'
+        return (f'<table align="{align}" width="80%" cellpadding="0" cellspacing="0" style="margin: 6px 0">'
+                f'<tr><td width="12" {edge}>{img("tl")}</td><td {tiny}></td><td width="12" {edge}>{img("tr")}</td></tr>'
+                f'<tr><td width="12" {bg}></td><td {bg}>{inner}</td><td width="12" {bg}></td></tr>'
+                f'<tr><td width="12" {edge}>{img("bl")}</td><td {tiny}></td><td width="12" {edge}>{img("br")}</td></tr>'
+                f'</table><br clear="all">')
 
     def answer_html(self, n, m):
         c = self.colors
-        text = html.escape(m["text"]).replace("\n", "<br>")
+        text = markdown_html(html.escape(m["text"]))
         text = re.sub(r"\[chunk (\d+)\]", lambda g: f'<a href="cite:{n}:{g.group(1)}">[{g.group(1)}]</a>', text)
         out = f'<span style="color:{c["muted"]}; font-size:9pt; font-weight:600">Blush</span><br>{text}'
         hits = m.get("hits", [])
         if m["kind"] == "idk" and hits:
             out += f'<br><span style="color:{c["muted"]}; font-size:9pt">Best match scored {hits[0]["score"]:.2f}, below the cutoff of {m["cutoff"]}.</span>'
         elif hits:
-            rows = "<br>".join(
-                f'<a href="cite:{n}:{i}">[{i}]</a> {html.escape(h["source"])}, {html.escape(h["location"])}'
+            # one tidy row per source: the number, the file name, then where in the file (muted)
+            rows = "".join(
+                f'<tr><td width="26" valign="top"><a href="cite:{n}:{i}">{i}</a></td>'
+                f'<td><a href="cite:{n}:{i}" style="color:{c["text"]}; font-weight:500">{html.escape(h["source"])}</a>'
+                f'<span style="color:{c["muted"]}">&nbsp;&nbsp;·&nbsp;&nbsp;{html.escape(pretty_location(h["location"]))}</span></td></tr>'
                 for i, h in enumerate(hits, start=1))
-            out += f'<br><br><span style="color:{c["muted"]}; font-size:9pt">Sources<br>{rows}</span>'
+            out += (f'<br><br><span style="color:{c["muted"]}; font-size:8pt; font-weight:600; letter-spacing:1px">SOURCES</span>'
+                    f'<table cellpadding="3" cellspacing="0" style="font-size:9pt; margin-top:2px">{rows}</table>')
         if self.settings["debug"] and hits:
             rows = "".join(
                 f'<tr><td>{i}</td><td>{h["score"]:.3f}{"" if h["score"] >= m["cutoff"] else " ✘"}</td>'
@@ -1423,6 +1536,7 @@ class BlushWindow(QMainWindow):
             return
         hit = messages[message_index]["hits"][chunk_number - 1]
         self.current_citation = (message_index, chunk_number)
+        self.chat.setTextCursor(QTextCursor(self.chat.document()))   # no dotted focus box on the clicked link
         if not self.source_card.isVisible():
             self.show_side("right", True)
         path = LIBRARY / hit["source"]
@@ -1433,19 +1547,43 @@ class BlushWindow(QMainWindow):
 
         # Rebuild the whole document as text, section by section, and remember where
         # the cited section starts, so we can find the chunk inside it.
-        full, section_start = "", None
+        # Markdown files show their **bold** and # headings as formatting, not symbols.
+        is_md = path.suffix.lower() == ".md"
+        full, section_start, bold, heads = "", None, [], []
         for section in load_file(path):
             if section["location"] == hit["location"] and section_start is None:
                 section_start = len(full)
-            full += f"── {section['location']} ──\n{section['text'].replace(chr(13), '')}\n\n"
+            full += f"── {section['location']} ──\n"
+            text, b, h = markdown_spans(section["text"].replace("\r", ""), headings=is_md)
+            bold += [(s + len(full), e + len(full)) for s, e in b]
+            heads += [(s + len(full), e + len(full), lvl) for s, e, lvl in h]
+            full += text + "\n\n"
 
         self.source.setCurrentCharFormat(QTextCharFormat())    # forget any old highlight colour
         self.source.setPlainText(full)
-        chunk = hit["text"].replace("\r", "")
-        start = full.find(chunk, section_start or 0)
-        if start < 0:
-            return
         cursor = QTextCursor(self.source.document())
+        for s, e in bold:
+            cursor.setPosition(s)
+            cursor.setPosition(e, QTextCursor.KeepAnchor)
+            fmt = QTextCharFormat()
+            fmt.setFontWeight(QFont.Bold)
+            cursor.mergeCharFormat(fmt)
+        for s, e, level in heads:
+            cursor.setPosition(s)
+            cursor.setPosition(e, QTextCursor.KeepAnchor)
+            fmt = QTextCharFormat()
+            fmt.setFontWeight(QFont.Bold)
+            fmt.setFontPointSize({1: 14, 2: 12.5}.get(level, 11))
+            cursor.mergeCharFormat(fmt)
+
+        chunk = markdown_spans(hit["text"].replace("\r", ""), headings=is_md)[0]
+        start = full.find(chunk, section_start or 0)
+        if start < 0:                          # chunk edge cut through some markdown: match its middle
+            middle = chunk[len(chunk) // 4: len(chunk) * 3 // 4]
+            found = full.find(middle, section_start or 0) if middle else -1
+            if found < 0:
+                return
+            start = max(0, found - len(chunk) // 4)
         cursor.setPosition(start)
         cursor.setPosition(start + len(chunk), QTextCursor.KeepAnchor)
         fmt = QTextCharFormat()

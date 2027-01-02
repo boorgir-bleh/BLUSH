@@ -41,7 +41,7 @@ sys.path.insert(0, str(ROOT))
 
 import chromadb                                       # noqa: E402
 import core                                           # noqa: E402
-from core import MODEL_NAME, SUPPORTED, SYSTEM_PROMPT, build_prompt, load_file  # noqa: E402
+from core import MODEL_NAME, SUPPORTED, build_prompt, load_file  # noqa: E402
 from web.security import (RateLimiter, check_file_contents, client_ip, is_https,  # noqa: E402
                           limit_body_size, safe_filename, security_headers)
 
@@ -249,6 +249,7 @@ class Question(BaseModel):
     sources: list[str] = Field(max_length=50)
     top_k: int = Field(3, ge=1, le=10)
     min_score: float = Field(0.58, ge=0, le=1)
+    answer_length: str = Field("medium", pattern="^(short|medium|long)$")
 
 
 def limits(sid: str, ip: str) -> dict:
@@ -290,7 +291,7 @@ def ask(q: Question, request: Request, response: Response):
     for key in (sid, "ip:" + ip, "ALL"):
         asked[(today, key)] += 1
     try:
-        text = core.ask_llm(SYSTEM_PROMPT, build_prompt(q.question, hits))
+        text = core.ask_llm(core.system_prompt(q.answer_length), build_prompt(q.question, hits))
         return {**result, "kind": "answer", "text": text, "limits": limits(sid, ip)}
     except core.LLMError as e:
         for key in (sid, "ip:" + ip, "ALL"):         # failed answers don't use up a question

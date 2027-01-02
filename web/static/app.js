@@ -13,7 +13,7 @@ const state = {
   uploading: [],            // names of files being indexed right now
   unticked: new Set(JSON.parse(sessionStorage.getItem("blush-unticked") || "[]")),
 };
-const prefs = Object.assign({ theme: "dark", top_k: 3, min_score: 0.58, debug: false, left_open: true, right_open: true },
+const prefs = Object.assign({ theme: "dark", top_k: 3, min_score: 0.58, answer_length: "medium", debug: false, left_open: true, right_open: true },
                             JSON.parse(localStorage.getItem("blush-prefs") || "{}"));
 const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform);
 
@@ -96,6 +96,7 @@ function openSettings() {
   $("top-k").value = prefs.top_k;
   $("min-score").value = prefs.min_score;
   $("debug").checked = prefs.debug;
+  $("answer-length").value = prefs.answer_length;
   $("settings").showModal();
 }
 $("settings-btn").onclick = openSettings;
@@ -103,6 +104,7 @@ $("settings").addEventListener("close", () => {
   prefs.top_k = Math.min(10, Math.max(1, parseInt($("top-k").value) || 3));
   prefs.min_score = Math.min(1, Math.max(0, parseFloat($("min-score").value) || 0.58));
   prefs.debug = $("debug").checked;
+  prefs.answer_length = $("answer-length").value;
   savePrefs();
   renderChat();
 });
@@ -241,8 +243,33 @@ window.addEventListener("drop", (e) => {
 });
 
 // ---------- chat ----------
-function textWithCitations(text, msgIndex) {
-  // Turn "[chunk 2]" into a clickable span; everything else stays plain text.
+// ---------- markdown ----------
+// The AI and .md files write **bold** and # headings. Show the formatting, not the symbols.
+const MD_HEADING = /^(#{1,6})\s+/;
+
+// Clean text plus where the bold parts and heading lines are, so the source pane can
+// still find the cited chunk by its position (same as markdown_spans in app.py).
+function mdSpans(text, headings = true) {
+  const lines = [], bold = [], heads = [];
+  let pos = 0;
+  for (let line of text.split("\n")) {
+    const m = headings ? line.match(MD_HEADING) : null;
+    if (m) line = line.slice(m[0].length);
+    const pieces = line.split("**");
+    let clean = "";
+    pieces.forEach((piece, i) => {
+      if (i % 2 && i < pieces.length - 1 && piece) bold.push([pos + clean.length, pos + clean.length + piece.length]);
+      clean += piece;
+    });
+    if (m && clean) heads.push([pos, pos + clean.length, m[1].length]);
+    lines.push(clean);
+    pos += clean.length + 1;
+  }
+  return { text: lines.join("\n"), bold, heads };
+}
+
+// Text with [chunk N] turned into clickable pills.
+function withCitations(text, msgIndex) {
   const frag = document.createDocumentFragment();
   text.split(/(\[chunk \d+\])/).forEach((part) => {
     const m = part.match(/^\[chunk (\d+)\]$/);
@@ -255,6 +282,24 @@ function textWithCitations(text, msgIndex) {
     } else if (part) {
       frag.append(document.createTextNode(part));
     }
+  });
+  return frag;
+}
+
+// An answer: each line can be a heading or a bullet, and **bold** works inside any line.
+function textWithCitations(text, msgIndex) {
+  const frag = document.createDocumentFragment();
+  text.split("\n").forEach((line, n, all) => {
+    const h = line.match(MD_HEADING);
+    let target = frag;
+    if (h) { target = el("strong", "md-h"); line = line.slice(h[0].length); frag.append(target); }
+    else line = line.replace(/^(\s*)[*-]\s+/, "$1• ");
+    line.split(/\*\*(.+?)\*\*/).forEach((part, i) => {
+      if (!part) return;
+      if (i % 2) { const b = el("strong"); b.append(withCitations(part, msgIndex)); target.append(b); }
+      else target.append(withCitations(part, msgIndex));
+    });
+    if (n < all.length - 1 && !h) frag.append("\n");   // a heading is a block: it ends its own line
   });
   return frag;
 }
@@ -408,7 +453,7 @@ async function ask(question, retry = false) {
     const r = await api("/api/ask", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ question, sources, top_k: prefs.top_k, min_score: prefs.min_score }),
+      body: JSON.stringify({ question, sources, top_k: prefs.top_k, min_score: prefs.min_score, answer_length: prefs.answer_length }),
     });
     state.messages.push({ role: "blush", kind: r.kind, text: r.text, hits: r.hits, cutoff: r.cutoff });
     showLimits(r.limits);
@@ -462,6 +507,31 @@ function markActiveCitation() {
   document.querySelectorAll(".source-chip").forEach((c) => c.classList.toggle("active", c.dataset.cite === activeCitation));
 }
 
+// Source pane: draw clean text with bold and headings, and wrap the cited range in <mark>.
+function renderRich(pane, md, range) {
+  const cuts = new Set([0, md.text.length]);
+  for (const [a, b] of md.bold) { cuts.add(a); cuts.add(b); }
+  for (const [a, b] of md.heads) { cuts.add(a); cuts.add(b); }
+  if (range) { cuts.add(range[0]); cuts.add(Math.min(range[1], md.text.length)); }
+  const points = [...cuts].sort((x, y) => x - y);
+  let mark = null;
+  for (let i = 0; i < points.length - 1; i++) {
+    const [a, b] = [points[i], points[i + 1]];
+    if (a === b) continue;
+    let node = document.createTextNode(md.text.slice(a, b));
+    if (md.bold.some(([x, y]) => a >= x && b <= y)) { const s = el("strong"); s.append(node); node = s; }
+    const head = md.heads.find(([x, y]) => a >= x && b <= y);
+    if (head) { const s = el("strong", `md-h h${Math.min(head[2], 3)}`); s.append(node); node = s; }
+    if (range && a >= range[0] && b <= range[1]) {
+      if (!mark) { mark = el("mark"); pane.append(mark); }
+      mark.append(node);
+    } else {
+      pane.append(node);
+    }
+  }
+  return mark;
+}
+
 async function openSource(msgIndex, chunkNumber) {
   const hit = state.messages[msgIndex]?.hits?.[chunkNumber - 1];
   if (!hit) return;
@@ -477,17 +547,20 @@ async function openSource(msgIndex, chunkNumber) {
     const { sections } = await api(`/api/source?file=${encodeURIComponent(hit.source)}`);
     pane.replaceChildren();
     let mark = null;
+    const isMd = hit.source.toLowerCase().endsWith(".md");
+    const chunk = mdSpans(hit.text.replace(/\r/g, ""), isMd).text;
     for (const s of sections) {
       pane.append(el("span", "section", `── ${s.location} ──`));
-      const text = s.text.replace(/\r/g, "");
-      const chunk = hit.text.replace(/\r/g, "");
-      const at = s.location === hit.location && !mark ? text.indexOf(chunk) : -1;
-      if (at >= 0) {
-        mark = el("mark", null, chunk);
-        pane.append(text.slice(0, at), mark, text.slice(at + chunk.length));
-      } else {
-        pane.append(text);
+      const md = mdSpans(s.text.replace(/\r/g, ""), isMd);
+      let at = s.location === hit.location && !mark ? md.text.indexOf(chunk) : -1;
+      if (at < 0 && s.location === hit.location && !mark && chunk.length > 8) {
+        // the chunk's edge cut through some markdown: find its middle instead
+        const mid = md.text.indexOf(chunk.slice(chunk.length / 4, (chunk.length * 3) / 4));
+        if (mid >= 0) at = Math.max(0, mid - Math.floor(chunk.length / 4));
       }
+      const range = at >= 0 ? [at, at + chunk.length] : null;
+      const m = renderRich(pane, md, range);
+      if (m) mark = m;
       pane.append("\n");
     }
     if (mark) mark.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
@@ -573,7 +646,6 @@ function commands() {
     { group: "Blush", label: "Get the desktop app", icon: P.down, run: showDesktop },
     { group: "Blush", label: "Delete all my files", icon: P.trash, run: resetFiles, when: () => library.files.length },
   ];
-  $("cmd-kbd").textContent = `${mod} K`;
   return list.filter((c) => !c.when || c.when());
 }
 const palette = { items: [], index: 0 };
@@ -637,7 +709,6 @@ $("palette-input").addEventListener("keydown", (e) => {
   }
 });
 $("palette").addEventListener("click", (e) => { if (e.target === $("palette")) $("palette").close(); });  // click outside
-$("cmd-btn").onclick = openPalette;
 
 document.addEventListener("keydown", (e) => {
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName) || document.querySelector("dialog[open]");
