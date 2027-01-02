@@ -4,6 +4,8 @@
 
 Blush is a retrieval-augmented generation (RAG) app, built step by step as a learning project. It comes as a Windows desktop app and as a small website.
 
+**New here? Read [OVERVIEW.md](OVERVIEW.md)**, a five-minute tour of what Blush does, how it works and how it was evaluated.
+
 ![The Blush website: an answer with a citation, and the cited passage highlighted in the source file](screenshots/website.png)
 
 | Desktop app | Developer settings |
@@ -68,7 +70,7 @@ python -m venv .venv
 | --- | --- | --- | --- |
 | **Parent-child 800** (default) | **35/36** | **0.98** | **16/16** |
 | Semantic 800 | 35/36 | 0.98 | 16/16 |
-| Fixed 1000 | 34/36 | 0.96 | — |
+| Fixed 1000 | 34/36 | 0.96 | not run |
 | Fixed 500 (original default) | 31/36 | 0.92 | 13/16 |
 
 **Why parent-child over semantic:** they tied on accuracy. Parent-child indexes about twice as fast, because semantic embeds every sentence to find topic shifts. It also has no threshold to tune, and its results stayed stable between runs. It's never worse than fixed-size on short documents either.
